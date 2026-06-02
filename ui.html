@@ -343,7 +343,7 @@ textarea.ceinput{min-height:58px;resize:vertical}
 <header>
  <div class="hwrap">
   <div class="brand">
-    <svg class="mark homelink" viewBox="0 0 40 40" fill="none" aria-hidden="true" onclick="setView('table')" style="cursor:pointer" title="Back to table view">
+    <svg class="mark homelink" viewBox="0 0 40 40" fill="none" aria-hidden="true" onclick="setView('map')" style="cursor:pointer" title="Back to map view">
       <circle cx="20" cy="20" r="18" stroke-width="1" style="stroke:var(--cyan);opacity:.45"/>
       <circle cx="20" cy="20" r="12" stroke-width="1" style="stroke:var(--cyan);opacity:.6"/>
       <circle cx="20" cy="20" r="6" stroke-width="1" style="stroke:var(--cyan)"/>
@@ -356,7 +356,7 @@ textarea.ceinput{min-height:58px;resize:vertical}
       <circle cx="28" cy="31" r="1.7" style="fill:var(--cyan)"/>
     </svg>
     <div>
-      <div class="namerow"><h1 class="homelink" onclick="setView('table')" onkeydown="if(event.key==='Enter')setView('table')" role="link" tabindex="0" title="Back to table view">NETRYX</h1><span class="tagsep">·</span><span class="tag">Network Intelligence</span><span class="tagline">› Discover · Monitor · Automate</span></div>
+      <div class="namerow"><h1 class="homelink" onclick="setView('map')" onkeydown="if(event.key==='Enter')setView('map')" role="link" tabindex="0" title="Back to map view">NETRYX</h1><span class="tagsep">·</span><span class="tag">Network Intelligence</span><span class="tagline">› Discover · Monitor · Automate</span></div>
     </div>
     <div class="env" id="env">locating network…</div>
     <button id="themebtn" class="ghost sm" onclick="toggleTheme()" title="Cycle theme · dark › medium › light" aria-label="Cycle theme between dark, medium and light" style="margin-left:12px;padding:6px 8px;line-height:0;align-self:center">
@@ -438,8 +438,8 @@ textarea.ceinput{min-height:58px;resize:vertical}
 
   <div class="viewbar">
     <div class="seg">
-      <button id="v-map" onclick="setView('map')">Map</button>
-      <button id="v-table" class="active" onclick="setView('table')">Table</button>
+      <button id="v-map" class="active" onclick="setView('map')">Map</button>
+      <button id="v-table" onclick="setView('table')">Table</button>
       <button id="v-cards" onclick="setView('cards')">Cards</button>
     </div>
     <div class="spacer"></div>
@@ -1852,7 +1852,7 @@ startEventStream();
 // Restore the view from the URL hash on load, and keep Back/Forward + refresh in sync.
 (function(){
   const VALID=['table','cards','map','hist','events','settings','audit'];
-  function fromHash(){ const h=(location.hash||'').replace(/^#/,''); return VALID.indexOf(h)>=0?h:'table'; }
+  function fromHash(){ const h=(location.hash||'').replace(/^#/,''); return VALID.indexOf(h)>=0?h:'map'; }
   const start=fromHash();
   if(start!=='table') setView(start);
   window.addEventListener('hashchange',function(){ const h=fromHash(); if(h!==view) setView(h); });
