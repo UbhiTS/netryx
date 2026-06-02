@@ -438,9 +438,9 @@ textarea.ceinput{min-height:58px;resize:vertical}
 
   <div class="viewbar">
     <div class="seg">
+      <button id="v-map" onclick="setView('map')">Map</button>
       <button id="v-table" class="active" onclick="setView('table')">Table</button>
       <button id="v-cards" onclick="setView('cards')">Cards</button>
-      <button id="v-map" onclick="setView('map')">Map</button>
     </div>
     <div class="spacer"></div>
     <div class="tool">
@@ -1084,14 +1084,27 @@ function groupOrder(keys){
   return keys.slice().sort((a,b)=>a.localeCompare(b,undefined,{numeric:true}));
 }
 function syncMapBar(){document.querySelectorAll('#view-map .mapbar button').forEach(b=>b.classList.toggle('active',b.dataset.m===mapMode));}
-function setMapMode(m){mapMode=m;expanded=new Set();syncMapBar();try{localStorage.setItem('ns_mapmode',m);}catch(_){}renderTopo();}
+function setMapMode(m){mapMode=m;expanded=new Set();syncMapBar();try{localStorage.setItem('ns_mapmode',m);}catch(_){}renderTopo();_scheduleAutoExplode();}
 function syncMapKey(){const k=document.getElementById('mapkey');if(k)k.style.display=(mapMode==='ipgrid')?'none':'';}
 function toggleMapKey(){const k=document.getElementById('mapkey');if(!k)return;
   const c=k.classList.toggle('collapsed');const ch=document.getElementById('mapkey-chev');if(ch)ch.textContent=c?'▸':'▾';
   try{localStorage.setItem('ns_mapkey',c?'1':'0');}catch(_){}}
 (function(){try{if(localStorage.getItem('ns_mapkey')==='1'){const k=document.getElementById('mapkey');if(k){k.classList.add('collapsed');const ch=document.getElementById('mapkey-chev');if(ch)ch.textContent='▸';}}}catch(_){}})();
 function setMapLabel(v){mapLabel=v;try{localStorage.setItem('ns_maplabel',v);}catch(_){}renderTopo();}
-function toggleGroup(key){ if(expanded.has(key))expanded.delete(key); else expanded.add(key); startGraph(_mapList); syncExpandBtn(); }
+// ---- Auto-explode the map 3s after it comes into view (cancelled by any manual interaction) ----
+let _autoExplodeTimer=null;
+function _scheduleAutoExplode(){
+  _cancelAutoExplode();
+  _autoExplodeTimer=setTimeout(function(){
+    _autoExplodeTimer=null;
+    if(view!=='map'||mapMode==='ipgrid')return;       // user moved away or grid mode has no groups
+    const keys=_groupKeys();
+    if(!keys.length||keys.every(k=>expanded.has(k)))return;   // nothing to expand / already open
+    toggleExpandAll();
+  },3000);
+}
+function _cancelAutoExplode(){if(_autoExplodeTimer){clearTimeout(_autoExplodeTimer);_autoExplodeTimer=null;}}
+function toggleGroup(key){ _cancelAutoExplode(); if(expanded.has(key))expanded.delete(key); else expanded.add(key); startGraph(_mapList); syncExpandBtn(); }
 function _groupKeys(){ return [...new Set((_mapList||[]).filter(d=>!d.is_gateway).map(d=>groupKey(d)))]; }
 const ICON_EXPAND='<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3"/></svg>';
 const ICON_COLLAPSE='<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2"/></svg>';
@@ -1106,6 +1119,7 @@ function syncExpandBtn(){
   b.title=lbl; b.setAttribute('aria-label',lbl);
 }
 function toggleExpandAll(){
+  _cancelAutoExplode();
   const keys=_groupKeys(); if(!keys.length)return;
   if(keys.every(k=>expanded.has(k))) expanded=new Set();      // all open -> collapse all
   else keys.forEach(k=>expanded.add(k));                       // otherwise -> expand all
@@ -1458,6 +1472,7 @@ function setView(v){
   // Extend the control band's bottom rule below the map sub-buttons when Map is open.
   const vb=document.querySelector('.viewbar'); if(vb)vb.classList.toggle('mapopen',v==='map');
   if(v!=='map')stopSim();
+  if(v==='map')_scheduleAutoExplode(); else _cancelAutoExplode();
   if(v==='hist')loadHistory();else if(v==='events')renderEvents();else if(v==='settings')renderSettings();else if(v==='audit')renderAudit();else render();
 }
 const SRC_LABELS={manual:'Manual',monitor:'Live monitor',schedule:'Scheduled',mcp:'MCP tool',api:'API',cli:'CLI',unknown:'Unknown'};
