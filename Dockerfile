@@ -5,8 +5,12 @@
 
 FROM python:3.12-slim
 
+# The service runs as a non-root user below. Docker's NET_RAW bounding
+# capability alone does not make it effective for that user, so grant the
+# ping executable the narrow file capability it needs.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        iputils-ping iproute2 net-tools \
+        iputils-ping iproute2 net-tools libcap2-bin \
+    && setcap cap_net_raw=ep "$(command -v ping)" \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
