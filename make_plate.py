@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Signal Cartography - canvas plate. Renders a radial network 'atlas'."""
-import math, random
+import math, os, random
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -8,11 +8,14 @@ from matplotlib import font_manager as fm
 from matplotlib.patches import Circle
 import numpy as np
 
-FONTDIR = "/sessions/dazzling-clever-keller/mnt/.claude/skills/canvas-design/canvas-fonts"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+FONTDIR = os.environ.get("NETRYX_FONTDIR", os.path.join(BASE_DIR, "fonts"))
 def reg(name):
-    p = f"{FONTDIR}/{name}"
-    fm.fontManager.addfont(p)
-    return fm.FontProperties(fname=p)
+    p = os.path.join(FONTDIR, name)
+    if os.path.isfile(p):
+        fm.fontManager.addfont(p)
+        return fm.FontProperties(fname=p)
+    return fm.FontProperties(family="monospace" if "Mono" in name else "sans-serif")
 
 f_thin   = reg("Jura-Light.ttf")
 f_med    = reg("Jura-Medium.ttf")
@@ -22,11 +25,9 @@ f_disp   = reg("Tektur-Regular.ttf")
 
 # palette ------------------------------------------------------------------
 GROUND  = "#080b12"
-INK2    = "#0c1barchive"  # placeholder, fixed below
 INK2    = "#0b1019"
 GRID    = "#15233a"
 GRIDS   = "#1d3350"
-RING    = "#22out"        # fixed below
 RING    = "#203a5e"
 CYAN    = "#49d8f2"
 BLUE    = "#3b82f6"
@@ -176,8 +177,10 @@ ax.text(0.62, ly - 0.104, "RADIAL · CONCENTRIC", ha="right", va="center", color
 ax.text(0, -1.20, spaced("OBSERVE · MAP · UNDERSTAND", 3), ha="center", va="center",
         color=MUTE2, fontsize=4.8, fontproperties=f_mono, zorder=7)
 
-fig.savefig("/sessions/dazzling-clever-keller/mnt/outputs/signal_cartography.png",
+OUTDIR = os.environ.get("NETRYX_OUTDIR", BASE_DIR)
+os.makedirs(OUTDIR, exist_ok=True)
+fig.savefig(os.path.join(OUTDIR, "signal_cartography.png"),
             facecolor=GROUND, dpi=300)
-fig.savefig("/sessions/dazzling-clever-keller/mnt/outputs/signal_cartography.pdf",
+fig.savefig(os.path.join(OUTDIR, "signal_cartography.pdf"),
             facecolor=GROUND)
 print("saved plate")

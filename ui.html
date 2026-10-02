@@ -467,8 +467,8 @@ textarea.ceinput{min-height:58px;resize:vertical}
   </div>
 
   <div id="view-cards" style="display:none"><div class="grid" id="grid"></div></div>
-  <div id="view-table"><div class="tablewrap"><table class="dev" id="tbl"></table></div></div>
-  <div id="view-map" style="display:none">
+  <div id="view-table" style="display:none"><div class="tablewrap"><table class="dev" id="tbl"></table></div></div>
+  <div id="view-map">
     <div class="mapbar" style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
       <div class="seg">
         <button data-m="graph" class="active" onclick="setMapMode('graph')">Graph</button>
@@ -544,7 +544,7 @@ textarea.ceinput{min-height:58px;resize:vertical}
 <script>
 "use strict";
 let devices=[], currentJob=null, pollTimer=null, monitorTimer=null;
-let view='table', lastKey='', searchT=null;
+let view='map', lastKey='', searchT=null;
 let sortCol='ip', sortDir=1;       // 1 = ascending, -1 = descending
 let editingIp=null;                // device whose card is in inline-edit mode
 let scanning=false;
@@ -553,6 +553,7 @@ let baseline=null, ROGUE=new Set(), DRIFT=new Map();
 let appInfo=null;
 let liveMaxId=0, evtSrc=null, liveConnected=false;   // live event stream (SSE) state
 let mcpTimer=null;   // auto-refresh timer for the MCP activity panel
+let _lastCreatedToken=null;
 
 const TYPE_META={
   "Router / Gateway":{c:"#c69026"},"Network device":{c:"#c69026"},
@@ -585,7 +586,7 @@ function icon(t){
   };
   return '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">'+(p[t]||p["Device"])+'</svg>';
 }
-function esc(s){if(s===null||s===undefined)return '';return(''+s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+function esc(s){if(s===null||s===undefined)return '';return(''+s).replace(/[&<>"'`]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;','`':'&#96;'}[c]));}
 function ipNum(ip){return ip.split('.').reduce((a,o)=>a*256+(+o),0);}
 function fmtDate(e){if(!e)return '';try{return new Date(e*1000).toLocaleDateString([], {month:'short',day:'numeric',year:'numeric'});}catch(_){return '';}}
 function metaRow(k,v){return v?'<span class="k">'+esc(k)+'</span><span class="v">'+esc(v)+'</span>':'';}
@@ -614,8 +615,8 @@ function targetError(str){
 }
 function toast(msg,kind){const t=document.createElement('div');t.className='t '+(kind||'');t.textContent=msg;
   document.getElementById('toast').appendChild(t);setTimeout(()=>t.remove(),5200);}
-async function api(path,opts){opts=Object.assign({cache:'no-store'},opts||{});const r=await fetch(path,opts);if(r.status===401){location.href='/login';throw new Error('unauthorized');}if(!r.ok)throw new Error('HTTP '+r.status);return r.json();}
-function signOut(){fetch('/api/logout',{method:'POST'}).then(()=>location.href='/login').catch(()=>location.href='/login');}
+async function api(path,opts){opts=Object.assign({cache:'no-store'},opts||{});opts.headers=Object.assign({'X-Netryx-Request':'1'},opts.headers||{});const r=await fetch(path,opts);if(r.status===401){location.href='/login';throw new Error('unauthorized');}if(!r.ok)throw new Error('HTTP '+r.status);return r.json();}
+function signOut(){fetch('/api/logout',{method:'POST',headers:{'Content-Type':'application/json','X-Netryx-Request':'1'},body:'{}'}).then(()=>location.href='/login').catch(()=>location.href='/login');}
 
 async function loadInfo(){
   try{const i=await api('/api/info');
@@ -721,7 +722,8 @@ async function createTokenUI(){
   try{
     const r=await api('/api/tokens',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'create',name:name,expires_days:days})});
     if(nm)nm.value=''; if(dys)dys.value='';
-    toast('API token created','green');
+    _lastCreatedToken=(r&&r.token)||null;
+    toast('API token created — copy it now (shown only once)','green');
     await renderSettings();
     const id=r&&r.token&&r.token.id;
     if(id){const el=document.getElementById('tokval-'+id);
@@ -730,6 +732,7 @@ async function createTokenUI(){
 }
 async function deleteTokenUI(id){
   try{
+    if(_lastCreatedToken&&_lastCreatedToken.id===id)_lastCreatedToken=null;
     await api('/api/tokens',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'delete',id:id})});
     toast('Token deleted','amber'); renderSettings();
   }catch(e){toast('Could not delete token: '+e.message,'red');}
@@ -1001,7 +1004,7 @@ function cardEditMarkup(d){
     '<input id="ce-name" class="ceinput" type="text" autocomplete="off" placeholder="e.g. Living-room TV" value="'+esc(d.name||'')+'">'+
     '<label class="celbl">Notes</label>'+
     '<textarea id="ce-notes" class="ceinput" placeholder="Anything to remember about this device">'+esc(d.notes||'')+'</textarea>'+
-    '<div class="hint" style="margin-top:7px">'+(d.mac?('MAC '+esc(d.mac)):'No MAC found — name/notes need a MAC to save.')+'</div>'+
+    '<div class="hint" style="margin-top:7px">'+(d.mac?('MAC '+esc(d.mac)):'No MAC found (routed host) — saved by IP.')+'</div>'+
     '<div class="cardbtns">'+
       '<button class="sm primary" onclick="saveCardEdit()">Save</button>'+
       '<button class="sm ghost" onclick="cancelCardEdit()">Cancel</button>'+
@@ -1686,17 +1689,24 @@ async function renderSettings(){
   '</div>';
   let trows='';
   if(toks.length){
-    trows=toks.map(t=>'<div class="tokrow"><div class="tokmeta"><div class="nm">'+esc(t.name||'token')+'</div>'+
-      '<div class="mm">created '+relTime(t.created)+' · '+(t.last_used?('used '+relTime(t.last_used)):'never used')+' · '+expLabel(t.expires)+'</div>'+
-      '<div class="tokval"><input id="tokval-'+esc(t.id)+'" type="password" readonly value="'+esc(t.token)+'" onclick="this.select()"><button class="sm ghost" title="Show token" onclick="toggleToken(\''+esc(t.id)+'\',this)">'+EYE+'</button><button class="sm ghost" onclick="copyText(\''+esc(t.token)+'\')">Copy</button></div></div>'+
-      '<div><button class="sm ghost" onclick="deleteTokenUI(\''+esc(t.id)+'\')">Delete</button></div></div>').join('');
+    trows=toks.map(t=>{
+      const isNew=_lastCreatedToken&&_lastCreatedToken.id===t.id;
+      const val=isNew?_lastCreatedToken.token:(t.token||'');
+      const valHtml=isNew
+        ? '<div class="tokval"><input id="tokval-'+esc(t.id)+'" type="text" readonly value="'+esc(val)+'" onclick="this.select()"><button class="sm primary" onclick="copyText(\''+esc(val)+'\')">Copy new token</button><span class="hint" style="align-self:center;color:var(--amber)">Save now — hashed at rest</span></div>'
+        : '<div class="tokval"><input id="tokval-'+esc(t.id)+'" type="text" readonly value="'+esc(val)+'" style="opacity:.75"><span class="hint" style="align-self:center">SHA-256 hashed at rest</span></div>';
+      return '<div class="tokrow"><div class="tokmeta"><div class="nm">'+esc(t.name||'token')+'</div>'+
+        '<div class="mm">created '+relTime(t.created)+' · '+(t.last_used?('used '+relTime(t.last_used)):'never used')+' · '+expLabel(t.expires)+'</div>'+
+        valHtml+'</div>'+
+        '<div><button class="sm ghost" onclick="deleteTokenUI(\''+esc(t.id)+'\')">Delete</button></div></div>';
+    }).join('');
   }else{trows='<p class="hint">No API tokens yet. Create one below for your agents or scripts.</p>';}
   html+='<div class="seccard"><h3>API tokens</h3>'+
-    '<div class="sub">Authorize agents and scripts with <span class="mono">Authorization: Bearer &lt;token&gt;</span> on the API and the MCP endpoint. Long-lived unless you set an expiry; values stay viewable so you can copy them into an agent later.</div>'+
+    '<div class="sub">Authorize agents and scripts with <span class="mono">Authorization: Bearer &lt;token&gt;</span> on the API and the MCP endpoint. Tokens are stored as SHA-256 hashes at rest; copy your token when it is first created.</div>'+
     trows+
     '<div class="tokform"><input type="text" id="tok-name" placeholder="Token name (e.g. claude-agent)"><input type="text" class="days" id="tok-days" placeholder="expiry days (blank = never)"><button class="sm primary" onclick="createTokenUI()">Create token</button></div>'+
     '<div class="sub" style="margin:14px 0 4px">Use it from an agent or curl:</div>'+
-    '<div class="snip">'+esc('curl -H "Authorization: Bearer <TOKEN>" '+mcpUrl+' -d \'{"jsonrpc":"2.0","id":1,"method":"tools/list"}\'')+'</div>'+
+    '<div class="snip">'+esc('curl -H "Authorization: Bearer nsk_your_token" '+mcpUrl+' -d \'{"jsonrpc":"2.0","id":1,"method":"tools/list"}\'')+'</div>'+
   '</div>';
   body.innerHTML=html;
 }
@@ -1748,6 +1758,7 @@ async function totpBegin(){
     const qrBlock = r.qr_svg
       ? '<div style="background:#fff;padding:10px;border-radius:8px;max-width:240px;width:100%">'+r.qr_svg+'</div>'
       : '<div class="hint">(QR rendering unavailable on this server)</div>';
+    const safeUri = String(r.uri||'').startsWith('otpauth://') ? String(r.uri) : '';
     p.innerHTML='<div class="seccard" style="margin:6px 0 0;padding:16px;background:var(--bg2)">'+
       '<div style="display:flex;flex-direction:column;align-items:center;gap:10px;margin-bottom:14px">'+
         '<div class="sub" style="margin:0;text-align:center"><b>Scan this QR code with your authenticator app</b></div>'+
@@ -1762,28 +1773,31 @@ async function totpBegin(){
             '<button class="sm ghost" onclick="copyText(\''+esc(r.secret)+'\')">Copy secret</button>'+
             '<span class="hint">Issuer: '+esc(r.issuer||'Netryx')+' &middot; Account: '+esc(r.username||'admin')+'</span>'+
           '</div>'+
-          '<div class="hint" style="margin-top:10px;word-break:break-all">On a phone you can also tap this deeplink: <a href="'+esc(r.uri)+'">'+esc(r.uri)+'</a></div>'+
+          (safeUri ? '<div class="hint" style="margin-top:10px;word-break:break-all">On a phone you can also tap this deeplink: <a href="'+esc(safeUri)+'">'+esc(safeUri)+'</a></div>' : '')+
         '</div>'+
       '</details>'+
-      '<div style="margin-top:16px"><b>Enter the 6-digit code your app shows to confirm:</b></div>'+
+      '<div style="margin-top:16px"><b>Confirm with your current password and 6-digit code:</b></div>'+
       '<div class="tokform" style="margin-top:8px">'+
+        '<input type="password" id="totp-cur-pw" placeholder="current password" autocomplete="current-password" style="max-width:180px">'+
         '<input type="text" id="totp-code" inputmode="numeric" maxlength="6" placeholder="123456" autocomplete="off" style="font-family:var(--mono);font-size:18px;letter-spacing:.25em;text-align:center;max-width:150px">'+
         '<button class="sm primary" onclick="totpConfirm(\''+esc(r.secret)+'\')">Confirm</button>'+
         '<button class="sm ghost" onclick="document.getElementById(\'totp-panel\').innerHTML=\'\'">Cancel</button>'+
       '</div>'+
     '</div>';
-    const ci=document.getElementById('totp-code'); if(ci)ci.focus();
+    const ci=document.getElementById('totp-cur-pw'); if(ci)ci.focus();
   }catch(e){toast('Could not start 2FA enrollment: '+e.message,'red');}
 }
 async function totpConfirm(secret){
+  const pw=(document.getElementById('totp-cur-pw')||{}).value||'';
   const code=(document.getElementById('totp-code').value||'').replace(/\D/g,'');
+  if(!pw){toast('Enter your current password to confirm 2FA enrollment','amber');return;}
   if(code.length!==6){toast('Enter the full 6-digit code','amber');return;}
   try{
     await api('/api/totp/confirm',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({secret:secret,code:code})});
+      body:JSON.stringify({secret:secret,code:code,current_password:pw})});
     toast('Two-factor authentication enabled.','green');
     renderSettings();
-  }catch(e){toast('Code did not verify - check your phone clock and try again.','red');}
+  }catch(e){toast((''+e.message).indexOf('403')>=0?'Current password is incorrect':'Code did not verify - check your phone clock and try again.','red');}
 }
 async function totpDisable(){
   const pw=document.getElementById('totp-disable-pw').value;
@@ -1831,7 +1845,7 @@ window.addEventListener('resize',()=>{if(view==='map')renderTopo();});
 // "Scan ports" — on by default, and remember the user's choice thereafter.
 function saveScanPorts(){try{localStorage.setItem('ns_scanports',document.getElementById('scanports').checked?'1':'0');}catch(_){}}
 // Theme cycle — forward through dark › medium › light › dark …
-// The early <head> script sets the initial value; this advances + remembers it.
+// The early head script sets the initial value; this advances + remembers it.
 var THEMES=['dark','medium','light'];
 function toggleTheme(){
   var cur=document.documentElement.getAttribute('data-theme');
@@ -1845,18 +1859,19 @@ try{matchMedia('(prefers-color-scheme: light)').addEventListener('change',functi
 });}catch(_){}
 (function(){var v=null;try{v=localStorage.getItem('ns_scanports');}catch(_){}
   var el=document.getElementById('scanports'); if(el) el.checked=(v==null)?true:(v==='1');})();
-loadInfo();
-loadBaseline(false);
-loadLast();
-startEventStream();
 // Restore the view from the URL hash on load, and keep Back/Forward + refresh in sync.
 (function(){
   const VALID=['table','cards','map','hist','events','settings','audit'];
   function fromHash(){ const h=(location.hash||'').replace(/^#/,''); return VALID.indexOf(h)>=0?h:'map'; }
   const start=fromHash();
-  if(start!=='table') setView(start);
+  if(start!=='map') setView(start);
+  else { const vb=document.querySelector('.viewbar'); if(vb)vb.classList.add('mapopen'); }
   window.addEventListener('hashchange',function(){ const h=fromHash(); if(h!==view) setView(h); });
 })();
+loadInfo();
+loadBaseline(false);
+loadLast();
+startEventStream();
 </script>
 </body>
 </html>

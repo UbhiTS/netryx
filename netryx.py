@@ -88,11 +88,65 @@ NETRYX_SECURE_COOKIES = os.environ.get("NETRYX_SECURE_COOKIES", "").strip().lowe
 COOKIE_ATTRS = "; HttpOnly; SameSite=Lax" + ("; Secure" if NETRYX_SECURE_COOKIES else "")
 TOKENS_FILE = os.path.join(DATA_DIR, "tokens.json")
 AUTH_FILE = os.path.join(DATA_DIR, "auth.json")
+NETRYX_ALLOW_WAN_TARGETS = os.environ.get("NETRYX_ALLOW_WAN_TARGETS", "").strip().lower() \
+    in ("1", "true", "yes", "on")
+NETRYX_ALLOWED_HOSTS = {
+    h.strip().lower()
+    for h in os.environ.get("NETRYX_ALLOWED_HOSTS", "").split(",")
+    if h.strip()
+}
 for _d in (DATA_DIR, HISTORY_DIR):
     try:
-        os.makedirs(_d, exist_ok=True)
+        os.makedirs(_d, mode=0o700, exist_ok=True)
+        if not IS_WINDOWS:
+            os.chmod(_d, 0o700)
     except Exception:
         pass
+
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-_]")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _clean_net_str(val, max_len=80):
+    """Strip ANSI escape sequences, C0/C1 control characters, and collapse whitespace."""
+    if val is None:
+        return None
+    s = _ANSI_RE.sub("", str(val))
+    s = _CTRL_RE.sub("", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if not s:
+        return None
+    return s[:max_len] if max_len else s
+
+
+def validate_target_ip(ip_str, allow_wan=None):
+    """Validate that ip_str is a literal unicast LAN IPv4/IPv6 address.
+
+    Blocks loopback (127.0.0.0/8, ::1), cloud metadata (169.254.169.254),
+    multicast, unspecified, broadcast, and public WAN IPs (unless
+    NETRYX_ALLOW_WAN_TARGETS=1 or allow_wan=True).
+    Returns (ok: bool, reason: str or None).
+    """
+    raw = (ip_str or "").strip()
+    if not raw:
+        return False, "IP address required"
+    try:
+        addr = ipaddress.ip_address(raw)
+    except Exception:
+        return False, "Invalid IP address: %s" % raw
+    if str(addr) in ("255.255.255.255", "169.254.169.254", "fe80::a9fe:a9fe"):
+        return False, "Target IP %s is restricted (broadcast/metadata)" % addr
+    if addr.is_loopback or addr.is_unspecified or addr.is_multicast or addr.is_reserved:
+        return False, "Target IP %s is reserved/loopback and not permitted" % addr
+    wan_ok = NETRYX_ALLOW_WAN_TARGETS if allow_wan is None else bool(allow_wan)
+    if not wan_ok:
+        is_cgnat = (addr.version == 4 and addr in _CGNAT_NET)
+        is_lan = addr.is_private or addr.is_link_local or is_cgnat
+        if not is_lan:
+            return False, "Public WAN target IP %s is blocked (set NETRYX_ALLOW_WAN_TARGETS=1 to override)" % addr
+    return True, None
 
 
 def log(msg):
@@ -103,6 +157,7 @@ def log(msg):
         sys.stderr.flush()
     except Exception:
         pass
+
 
 
 COMMON_PORTS = {
@@ -393,9 +448,9 @@ def grab_banner(ip, port, timeout=1.0):
         text = data.decode("utf-8", errors="ignore")
         m = re.search(r"Server:\s*(.+)", text, re.IGNORECASE)
         if m:
-            return m.group(1).strip()[:80]
+            return _clean_net_str(m.group(1), 80)
         line = re.sub(r"[^\x20-\x7e]", "", text.strip().splitlines()[0]) if text.strip() else ""
-        return line[:80] or None
+        return _clean_net_str(line, 80)
     except Exception:
         return None
 
@@ -425,13 +480,12 @@ def get_arp_table():
 
 
 def reverse_dns(ip):
+    """Resolve PTR hostname without mutating process-global socket.setdefaulttimeout()."""
     try:
-        socket.setdefaulttimeout(1.0)
-        return socket.gethostbyaddr(ip)[0]
+        host = socket.gethostbyaddr(ip)[0]
+        return _clean_net_str(host, 120)
     except Exception:
         return None
-    finally:
-        socket.setdefaulttimeout(None)
 
 
 def os_from_ttl(ttl):
@@ -465,7 +519,7 @@ def get_ports(profile):
 
 
 def wake_on_lan(mac):
-    clean = re.sub(r"[^0-9a-fA-F]", "", mac)
+    clean = re.sub(r"[^0-9a-fA-F]", "", mac or "")
     if len(clean) != 12:
         raise ValueError("Invalid MAC address")
     packet = b"\xff" * 6 + bytes.fromhex(clean) * 16
@@ -492,6 +546,7 @@ SNMP_SYSNAME = "1.3.6.1.2.1.1.5.0"
 
 
 def _ber_len(n):
+    n = max(0, int(n))
     if n < 0x80:
         return bytes([n])
     b = b""
@@ -506,9 +561,10 @@ def _ber(tag, body):
 
 
 def _ber_int(n):
+    n = int(n)
     if n == 0:
         body = b"\x00"
-    else:
+    elif n > 0:
         body = b""
         x = n
         while x:
@@ -516,13 +572,28 @@ def _ber_int(n):
             x >>= 8
         if body[0] & 0x80:
             body = b"\x00" + body
+    else:
+        # Two's complement encoding for negative integers (prevents infinite shift loop)
+        bit_len = max(8, ((n.bit_length() + 8) // 8) * 8)
+        val = (1 << bit_len) + n
+        body = val.to_bytes(bit_len // 8, "big")
+        while len(body) > 1 and body[0] == 0xFF and (body[1] & 0x80):
+            body = body[1:]
     return _ber(0x02, body)
 
 
 def _ber_oid(oid):
-    parts = [int(p) for p in oid.strip(".").split(".")]
-    body = bytes([40 * parts[0] + parts[1]])
-    for p in parts[2:]:
+    raw = (oid or "").strip().strip(".")
+    if not raw:
+        raise ValueError("Empty OID")
+    parts = [int(p) for p in raw.split(".")]
+    if len(parts) < 2 or any(p < 0 for p in parts):
+        raise ValueError("Invalid OID: %s" % oid)
+    if parts[0] not in (0, 1, 2) or (parts[0] < 2 and parts[1] >= 40):
+        raise ValueError("Invalid OID root arcs: %s" % oid)
+    first = 40 * parts[0] + parts[1]
+    body = b""
+    for idx, p in enumerate([first] + parts[2:]):
         if p < 0x80:
             body += bytes([p])
         else:
@@ -537,6 +608,8 @@ def _ber_oid(oid):
 
 def _ber_tlvs(data):
     out = []
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        return out
     i, n = 0, len(data)
     while i < n:
         tag = data[i]
@@ -547,9 +620,13 @@ def _ber_tlvs(data):
         i += 1
         if ln & 0x80:
             k = ln & 0x7F
+            if k == 0 or k > 4 or (i + k) > n:
+                break
             ln = int.from_bytes(data[i:i + k], "big")
             i += k
-        out.append((tag, data[i:i + ln]))
+        if ln < 0 or (i + ln) > n:
+            break
+        out.append((tag, bytes(data[i:i + ln])))
         i += ln
     return out
 
@@ -557,7 +634,10 @@ def _ber_tlvs(data):
 def _decode_oid(body):
     if not body:
         return ""
-    arcs = [body[0] // 40, body[0] % 40]
+    first = body[0]
+    first_arc = min(2, first // 40)
+    second_arc = first - (40 * first_arc)
+    arcs = [first_arc, second_arc]
     v = 0
     for b in body[1:]:
         v = (v << 7) | (b & 0x7F)
@@ -569,14 +649,33 @@ def _decode_oid(body):
 
 def _decode_val(tag, body):
     if tag == 0x04:
-        return body.decode("utf-8", "ignore").replace("\x00", "").strip()
+        return _clean_net_str(body.decode("utf-8", "ignore").replace("\x00", ""), 512) or ""
     if tag == 0x06:
         return _decode_oid(body)
-    if tag in (0x02, 0x41, 0x42, 0x43, 0x44, 0x46):
+    if tag == 0x02:
+        return int.from_bytes(body, "big", signed=True) if body else 0
+    if tag in (0x41, 0x42, 0x43, 0x44, 0x46):
         return int.from_bytes(body, "big") if body else 0
     if tag == 0x05:
         return None
-    return body.decode("latin-1", "ignore").strip()
+    return _clean_net_str(body.decode("latin-1", "ignore"), 512) or ""
+
+
+def _snmp_extract_req_id(data):
+    """Extract the integer request-id from an SNMP response PDU, or None."""
+    try:
+        top = _ber_tlvs(data)
+        if not top:
+            return None
+        seq = _ber_tlvs(top[0][1])
+        for tag, body in seq:
+            if 0xA0 <= tag <= 0xA5:
+                items = _ber_tlvs(body)
+                if items and items[0][0] == 0x02 and items[0][1]:
+                    return int.from_bytes(items[0][1], "big")
+    except Exception:
+        pass
+    return None
 
 
 def _snmp_parse(data):
@@ -609,17 +708,30 @@ def _snmp_parse(data):
 
 def _snmp_send(ip, oids, pdu_tag, community, timeout, port=161):
     """Send a v2c PDU (0xA0 GET / 0xA1 GETNEXT) and return the raw response bytes."""
-    req_id = random.randint(1, 0x7FFFFFFF)
+    ok_ip, reason = validate_target_ip(ip)
+    if not ok_ip:
+        raise ValueError(reason or "invalid target IP")
+    ip = str(ipaddress.ip_address(ip.strip()))
+    port = int(port)
+    if port < 1 or port > 65535:
+        raise ValueError("Invalid SNMP port: %d" % port)
+    comm_str = str(community or "public")[:128]
+    req_id = secrets.randbelow(0x7FFFFFFE) + 1
     vbs = b""
     for oid in oids:
         vbs += _ber(0x30, _ber_oid(oid) + _ber(0x05, b""))
     pdu = _ber(pdu_tag, _ber_int(req_id) + _ber_int(0) + _ber_int(0) + _ber(0x30, vbs))
-    msg = _ber(0x30, _ber_int(1) + _ber(0x04, community.encode()) + pdu)  # version 1 == v2c
+    msg = _ber(0x30, _ber_int(1) + _ber(0x04, comm_str.encode("utf-8")) + pdu)  # version 1 == v2c
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.settimeout(timeout)
+    s.settimeout(max(0.1, min(5.0, float(timeout))))
     try:
-        s.sendto(msg, (ip, int(port)))
-        data, _ = s.recvfrom(8192)
+        s.sendto(msg, (ip, port))
+        data, addr = s.recvfrom(8192)
+        if addr and addr[0] != ip:
+            return b""
+        resp_id = _snmp_extract_req_id(data)
+        if resp_id is not None and resp_id != req_id:
+            return b""
         return data
     finally:
         try:
@@ -629,7 +741,7 @@ def _snmp_send(ip, oids, pdu_tag, community, timeout, port=161):
 
 
 def _snmp_parse_vbs(data):
-    """Parse a response into (error_status, [(oid, value_tag, value), ...]), in order."""
+    """Parse a response into (error_status, list of (oid, value_tag, value) tuples), in order."""
     err, vbs = 0, []
     try:
         top = _ber_tlvs(data)
@@ -658,6 +770,7 @@ def _snmp_parse_vbs(data):
     except Exception:
         pass
     return err, vbs
+
 
 
 def snmp_get(ip, oids, community="public", timeout=0.9, port=161):
@@ -1083,7 +1196,7 @@ def _parse_nbstat(data):
         i += 1
         comp = wg = None
         for _ in range(num):
-            nm = data[i:i + 15].decode("ascii", "ignore").strip()
+            nm = _clean_net_str(data[i:i + 15].decode("ascii", "ignore"), 60)
             suffix = data[i + 15]
             flags = struct.unpack(">H", data[i + 16:i + 18])[0]
             i += 18
@@ -1100,6 +1213,32 @@ def _parse_nbstat(data):
 
 
 # ---- SSDP / UPnP ---------------------------------------------------------- #
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse all HTTP redirects during LAN discovery probes to prevent redirect-based SSRF."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _is_safe_ssdp_url(url, responder_ip):
+    """Ensure SSDP LOCATION URL uses http/https and points strictly to responder_ip."""
+    try:
+        ok_ip, _ = validate_target_ip(responder_ip)
+        if not ok_ip:
+            return False
+        valid_ip = str(ipaddress.ip_address(responder_ip.strip()))
+        parsed = urlparse((url or "").strip())
+        if parsed.scheme.lower() not in ("http", "https"):
+            return False
+        host = (parsed.hostname or "").strip()
+        if not host or host != valid_ip:
+            return False
+        if parsed.port is not None and (parsed.port < 1 or parsed.port > 65535):
+            return False
+        return True
+    except Exception:
+        return False
+
 
 def ssdp_sweep(timeout=3.0):
     msg = ("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n"
@@ -1130,7 +1269,9 @@ def ssdp_sweep(timeout=3.0):
                 break
             m = re.search(r"LOCATION:\s*(\S+)", data.decode("utf-8", "ignore"), re.IGNORECASE)
             if m:
-                locations.setdefault(addr[0], set()).add(m.group(1).strip())
+                loc_url = m.group(1).strip()
+                if _is_safe_ssdp_url(loc_url, addr[0]):
+                    locations.setdefault(addr[0], set()).add(loc_url)
     except Exception:
         pass
     finally:
@@ -1140,20 +1281,25 @@ def ssdp_sweep(timeout=3.0):
             pass
 
     out = {}
+    opener = urllib.request.build_opener(_NoRedirectHandler())
 
     def fetch(item):
         ip, urls = item
         for url in list(urls)[:1]:
+            if not _is_safe_ssdp_url(url, ip):
+                continue
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": "Netryx"})
-                with urllib.request.urlopen(req, timeout=2.5) as r:
+                with opener.open(req, timeout=2.5) as r:
                     xml = r.read(16000).decode("utf-8", "ignore")
                 info = {}
                 for tag in ("friendlyName", "manufacturer", "modelName",
                             "modelNumber", "modelDescription", "deviceType"):
                     mm = re.search(r"<%s>([^<]+)</%s>" % (tag, tag), xml, re.IGNORECASE)
                     if mm:
-                        info[tag] = mm.group(1).strip()[:80]
+                        cleaned = _clean_net_str(mm.group(1), 80)
+                        if cleaned:
+                            info[tag] = cleaned
                 if info:
                     return (ip, info)
             except Exception:
@@ -1174,21 +1320,23 @@ def ssdp_sweep(timeout=3.0):
 def http_title(ip, port, timeout=1.5):
     scheme = "https" if port in WEB_PORTS_HTTPS else "http"
     url = "%s://%s:%d/" % (scheme, ip, port)
-    ctx = None
+    handlers = [_NoRedirectHandler()]
     if scheme == "https":
         try:
             ctx = ssl.create_default_context()
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
+            handlers.append(urllib.request.HTTPSHandler(context=ctx))
         except Exception:
-            ctx = None
+            pass
     try:
+        opener = urllib.request.build_opener(*handlers)
         req = urllib.request.Request(url, headers={"User-Agent": "Netryx"})
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+        with opener.open(req, timeout=timeout) as r:
             html = r.read(8192).decode("utf-8", "ignore")
         m = re.search(r"<title[^>]*>([^<]+)</title>", html, re.IGNORECASE | re.DOTALL)
         if m:
-            return re.sub(r"\s+", " ", m.group(1)).strip()[:80] or None
+            return _clean_net_str(m.group(1), 80)
     except Exception:
         return None
     return None
@@ -1199,11 +1347,11 @@ def http_title(ip, port, timeout=1.5):
 def _fmt_asn1_time(tag, body):
     s = body.decode("ascii", "ignore")
     try:
-        if tag == 0x17 and len(s) >= 6:       # UTCTime YYMMDD...
+        if tag == 0x17 and len(s) >= 6:       # UTCTime YYMMDD
             yy = int(s[0:2])
             year = 2000 + yy if yy < 50 else 1900 + yy
             return "%04d-%s-%s" % (year, s[2:4], s[4:6])
-        if tag == 0x18 and len(s) >= 8:       # GeneralizedTime YYYYMMDD...
+        if tag == 0x18 and len(s) >= 8:       # GeneralizedTime YYYYMMDD
             return "%s-%s-%s" % (s[0:4], s[4:6], s[6:8])
     except Exception:
         pass
@@ -1216,7 +1364,7 @@ def _x509_find_cn(name_body):
             for _t2, atv in _ber_tlvs(rdn):            # AttributeTypeAndValue SEQ
                 kv = _ber_tlvs(atv)
                 if len(kv) >= 2 and kv[0][1] == b"\x55\x04\x03":   # OID 2.5.4.3 (CN)
-                    return kv[1][1].decode("utf-8", "ignore")[:80]
+                    return _clean_net_str(kv[1][1].decode("utf-8", "ignore"), 80)
     except Exception:
         pass
     return None
@@ -1227,7 +1375,7 @@ def _x509_cn_expiry(der):
         cert = _ber_tlvs(der)[0][1]
         tbs = _ber_tlvs(cert)[0][1]
         seqs = [b for (t, b) in _ber_tlvs(tbs) if t == 0x30]
-        # seqs = [sigAlg, issuer, validity, subject, spki, ...]
+        # seqs = [sigAlg, issuer, validity, subject, spki]
         issuer_b, validity_b, subject_b = seqs[1], seqs[2], seqs[3]
         times = _ber_tlvs(validity_b)
         exp = _fmt_asn1_time(times[1][0], times[1][1]) if len(times) >= 2 else None
@@ -1352,7 +1500,8 @@ def _mdns_txt(txt, rec):
         if "=" in kv:
             k, v = kv.split("=", 1)
             if k.lower() in ("model", "md", "ty") and v and not rec.get("model"):
-                rec["model"] = v[:60]
+                rec["model"] = _clean_net_str(v, 60)
+
 
 
 def guess_device_type(d):
@@ -1419,16 +1568,23 @@ _SAVE_LOCK = threading.Lock()
 
 def _save_json(path, data):
     """Durably persist JSON: serialize under a lock, write to a temp file in the
-    same directory, fsync, then atomically os.replace() into place. A crash or
-    container kill can never leave a half-written tokens.json / auth.json /
-    baseline.json behind, and concurrent writers can't interleave."""
-    tmp = "%s.%d.tmp" % (path, os.getpid())
+    same directory with 0600 permissions, fsync, then atomically os.replace() into
+    place. A crash or container kill can never leave a half-written tokens.json /
+    auth.json / baseline.json behind, and concurrent writers cannot interleave."""
+    tmp = "%s.%d.%d.tmp" % (path, os.getpid(), threading.get_ident())
     try:
         with _SAVE_LOCK:
-            with open(tmp, "w", encoding="utf-8") as f:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+            fd = os.open(tmp, flags, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
                 f.flush()
                 os.fsync(f.fileno())
+            if not IS_WINDOWS:
+                try:
+                    os.chmod(tmp, 0o600)
+                except Exception:
+                    pass
             os.replace(tmp, path)
         return True
     except Exception as e:
@@ -1436,7 +1592,7 @@ def _save_json(path, data):
             os.remove(tmp)
         except Exception:
             pass
-        # Don't fail silently — a non-writable data dir is the usual cause and
+        # Do not fail silently — a non-writable data dir is the usual cause and
         # otherwise looks like "the UI/API did nothing".
         log("WARNING: could not write %s (%s) — is the data directory writable?" % (path, e))
         return False
@@ -1456,9 +1612,9 @@ def save_device_meta(key, name, notes):
     meta = load_devices_meta()
     entry = meta.get(key, {})
     if name is not None:
-        entry["name"] = name
+        entry["name"] = _clean_net_str(name, 80) or ""
     if notes is not None:
-        entry["notes"] = notes
+        entry["notes"] = _clean_net_str(notes, 400) or ""
     meta[key] = entry
     return _save_json(DEVICES_FILE, meta)
 
@@ -1555,7 +1711,7 @@ def baseline_from_devices(devices):
 
 
 def approve_devices(keys, devices):
-    """Add specific devices (by mac/ip key) to the existing baseline."""
+    """Add specific devices (by mac/ip key) to the current baseline."""
     now = time.time()
     b = load_baseline()
     b["created"] = b.get("created") or now
@@ -1609,6 +1765,7 @@ SEVERITY_RANK = {"info": 0, "warning": 1, "high": 2, "critical": 3}
 EVENTS_LOCK = threading.Lock()
 RECENT_EVENTS = []          # [{id,time,kind,severity,data}], newest last
 _EVENT_SEQ = 0
+_EVENTS_MTIME_NS = 0
 
 
 class _EventHub:
@@ -1633,8 +1790,12 @@ EVENT_HUB = _EventHub()
 
 
 def _load_recent_events():
-    global RECENT_EVENTS, _EVENT_SEQ
+    global RECENT_EVENTS, _EVENT_SEQ, _EVENTS_MTIME_NS
     evs = _load_json(EVENTS_FILE, []) or []
+    try:
+        _EVENTS_MTIME_NS = os.stat(EVENTS_FILE).st_mtime_ns
+    except Exception:
+        _EVENTS_MTIME_NS = 0
     seq = 0
     for e in evs:
         if not e.get("id"):
@@ -1648,20 +1809,33 @@ def _load_recent_events():
     EVENT_HUB.seq = _EVENT_SEQ
 
 
+def _sync_events_if_changed():
+    global _EVENTS_MTIME_NS
+    try:
+        st = os.stat(EVENTS_FILE).st_mtime_ns
+        if st != _EVENTS_MTIME_NS:
+            _load_recent_events()
+    except Exception:
+        pass
+
+
 def list_events(limit=100):
     with EVENTS_LOCK:
+        _sync_events_if_changed()
         evs = list(RECENT_EVENTS)
     return (evs[-int(limit):] if limit else evs)[::-1]
 
 
 def events_since(since):
     with EVENTS_LOCK:
+        _sync_events_if_changed()
         return [e for e in RECENT_EVENTS if e.get("id", 0) > since]
 
 
 def record_event(kind, data):
-    global _EVENT_SEQ
+    global _EVENT_SEQ, _EVENTS_MTIME_NS
     with EVENTS_LOCK:
+        _sync_events_if_changed()
         _EVENT_SEQ += 1
         ev = {"id": _EVENT_SEQ, "time": time.time(), "kind": kind,
               "severity": EVENT_SEVERITY.get(kind, "info"), "data": data}
@@ -1669,6 +1843,10 @@ def record_event(kind, data):
         if len(RECENT_EVENTS) > EVENTS_MAX:
             del RECENT_EVENTS[:-EVENTS_MAX]
         _save_json(EVENTS_FILE, RECENT_EVENTS)
+        try:
+            _EVENTS_MTIME_NS = os.stat(EVENTS_FILE).st_mtime_ns
+        except Exception:
+            pass
     EVENT_HUB.publish()          # wake SSE / long-poll waiters (same process)
     return ev
 
@@ -1695,10 +1873,12 @@ def _emit(events):
     def worker():
         if NETRYX_WEBHOOK:
             try:
-                req = urllib.request.Request(
-                    NETRYX_WEBHOOK, data=json.dumps(payload).encode("utf-8"),
-                    headers={"Content-Type": "application/json"})
-                urllib.request.urlopen(req, timeout=5).read()
+                parsed_wh = urlparse(NETRYX_WEBHOOK)
+                if parsed_wh.scheme in ("http", "https"):
+                    req = urllib.request.Request(
+                        NETRYX_WEBHOOK, data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"})
+                    urllib.request.urlopen(req, timeout=5).read()
             except Exception:
                 pass
         if NETRYX_MQTT:
@@ -1813,23 +1993,78 @@ def mqtt_publish(topic, message, timeout=5):
 
 
 # --------------------------------------------------------------------------- #
-# API tokens + access control
+# API tokens + access control (SHA-256 hashed at rest + in-memory cache)
 # --------------------------------------------------------------------------- #
 
+_TOKENS_CACHE = {"mtime_ns": -1, "data": {"tokens": []}}
+_TOKENS_LOCK = threading.Lock()
+
+
+def _hash_token(raw_token):
+    return hashlib.sha256((raw_token or "").encode("utf-8")).hexdigest()
+
+
+def _mask_token(raw_token):
+    s = str(raw_token or "")
+    if len(s) <= 12:
+        return "nsk_****"
+    return s[:8] + "****" + s[-4:]
+
+
 def load_tokens():
-    d = _load_json(TOKENS_FILE, {"tokens": []})
-    if "tokens" not in d:
-        d = {"tokens": []}
-    return d
+    with _TOKENS_LOCK:
+        try:
+            st = os.stat(TOKENS_FILE).st_mtime_ns
+        except Exception:
+            st = 0
+        if st == _TOKENS_CACHE["mtime_ns"] and _TOKENS_CACHE["data"]:
+            return _TOKENS_CACHE["data"]
+        d = _load_json(TOKENS_FILE, {"tokens": []})
+        if not isinstance(d, dict) or "tokens" not in d or not isinstance(d["tokens"], list):
+            d = {"tokens": []}
+        migrated = False
+        for t in d["tokens"]:
+            raw = t.get("token")
+            if raw and not t.get("token_hash") and "****" not in str(raw):
+                t["token_hash"] = _hash_token(raw)
+                t["token_preview"] = _mask_token(raw)
+                t.pop("token", None)
+                migrated = True
+        if migrated:
+            _save_json(TOKENS_FILE, d)
+            try:
+                st = os.stat(TOKENS_FILE).st_mtime_ns
+            except Exception:
+                st = 0
+        _TOKENS_CACHE["mtime_ns"] = st
+        _TOKENS_CACHE["data"] = d
+        return d
 
 
 def save_tokens(d):
-    _save_json(TOKENS_FILE, d)
+    with _TOKENS_LOCK:
+        _save_json(TOKENS_FILE, d)
+        try:
+            _TOKENS_CACHE["mtime_ns"] = os.stat(TOKENS_FILE).st_mtime_ns
+        except Exception:
+            _TOKENS_CACHE["mtime_ns"] = 0
+        _TOKENS_CACHE["data"] = d
     return d
 
 
 def list_tokens():
-    return load_tokens().get("tokens", [])
+    """Return token metadata with masked previews (never expose stored secret hashes or raw tokens)."""
+    out = []
+    for t in load_tokens().get("tokens", []):
+        out.append({
+            "id": t.get("id"),
+            "name": t.get("name"),
+            "token": t.get("token_preview") or "nsk_****",
+            "created": t.get("created"),
+            "last_used": t.get("last_used"),
+            "expires": t.get("expires"),
+        })
+    return out
 
 
 def create_token(name="token", expires_days=None):
@@ -1840,12 +2075,30 @@ def create_token(name="token", expires_days=None):
             exp = time.time() + float(expires_days) * 86400
     except Exception:
         exp = None
-    rec = {"id": secrets.token_hex(5), "name": (str(name or "token"))[:60],
-           "token": "nsk_" + secrets.token_urlsafe(32),
-           "created": time.time(), "last_used": None, "expires": exp}
-    d.setdefault("tokens", []).append(rec)
+    raw_secret = "nsk_" + secrets.token_urlsafe(32)
+    clean_name = _clean_net_str(name or "token", 60) or "token"
+    now = time.time()
+    stored_rec = {
+        "id": secrets.token_hex(5),
+        "name": clean_name,
+        "token_hash": _hash_token(raw_secret),
+        "token_preview": _mask_token(raw_secret),
+        "created": now,
+        "last_used": None,
+        "expires": exp,
+    }
+    d.setdefault("tokens", []).append(stored_rec)
     save_tokens(d)
-    return rec
+    # Return the full plaintext token ONCE at creation time so the caller can copy it.
+    return {
+        "id": stored_rec["id"],
+        "name": stored_rec["name"],
+        "token": raw_secret,
+        "token_preview": stored_rec["token_preview"],
+        "created": now,
+        "last_used": None,
+        "expires": exp,
+    }
 
 
 def delete_token(tid):
@@ -1854,6 +2107,16 @@ def delete_token(tid):
     d["tokens"] = [t for t in d.get("tokens", []) if t.get("id") != tid]
     save_tokens(d)
     return len(d["tokens"]) != n0
+
+
+def _token_matches(value, rec):
+    if not value or not isinstance(rec, dict):
+        return False
+    th = rec.get("token_hash")
+    if th:
+        return hmac.compare_digest(_hash_token(value), th)
+    raw = rec.get("token", "")
+    return bool(raw and hmac.compare_digest(value, raw))
 
 
 def token_valid(value):
@@ -1865,14 +2128,17 @@ def token_valid(value):
     now = time.time()
     hit = None
     for t in d.get("tokens", []):
-        if hmac.compare_digest(value, t.get("token", "")):
+        if _token_matches(value, t):
             if t.get("expires") and now > t["expires"]:
                 return False
             hit = t
             break
     if hit:
+        last = hit.get("last_used") or 0
         hit["last_used"] = now
-        save_tokens(d)
+        # Throttle disk writes to at most once every 60 seconds per token (PERF-02)
+        if (now - last) >= 60.0:
+            save_tokens(d)
         return True
     return False
 
@@ -1885,11 +2151,22 @@ def _hash_pw(password, salt):
 
 
 def set_admin(username, password):
+    old = _load_json(AUTH_FILE, None) or {}
+    old_user = old.get("username")
+    new_user = _clean_net_str(username or "admin", 60) or "admin"
     salt = secrets.token_bytes(16)
-    a = {"username": (str(username or "admin").strip() or "admin"),
+    a = {"username": new_user,
          "salt": salt.hex(), "hash": _hash_pw(password or "admin", salt),
          "algo": "pbkdf2_sha256", "iter": PBKDF2_ITER, "updated": time.time()}
     _save_json(AUTH_FILE, a)
+    # Migrate TOTP 2FA entry if the admin username changed so 2FA is never orphaned (SEC-06)
+    if old_user and _totp_key(old_user) != _totp_key(new_user):
+        with TOTP_LOCK:
+            td = totp_load()
+            old_k, new_k = _totp_key(old_user), _totp_key(new_user)
+            if old_k in td and new_k not in td:
+                td[new_k] = td.pop(old_k)
+                totp_save(td)
     return a
 
 
@@ -1938,6 +2215,7 @@ TOTP_LOCK = threading.Lock()
 TOTP_PERIOD = 30
 TOTP_DIGITS = 6
 TOTP_WINDOW = 1   # accept the previous + next 30s step to tolerate clock skew
+_TOTP_USED_STEPS = {}   # secret_hash -> last_accepted_counter (anti-replay per RFC 6238 §5.2)
 
 
 def _b32_encode(raw):
@@ -1967,16 +2245,27 @@ def totp_compute(secret_b32, counter):
     return str(code % (10 ** TOTP_DIGITS)).zfill(TOTP_DIGITS)
 
 
-def totp_verify(secret_b32, code):
+def totp_verify(secret_b32, code, consume=True):
     if not secret_b32 or not code:
         return False
     code = str(code).strip().replace(" ", "")
     if len(code) != TOTP_DIGITS or not code.isdigit():
         return False
     now_counter = int(time.time() // TOTP_PERIOD)
-    for delta in range(-TOTP_WINDOW, TOTP_WINDOW + 1):
-        if hmac.compare_digest(code, totp_compute(secret_b32, now_counter + delta)):
-            return True
+    sh = hashlib.sha256(secret_b32.strip().upper().encode("utf-8")).hexdigest()
+    with TOTP_LOCK:
+        last_step = _TOTP_USED_STEPS.get(sh, -1)
+        for delta in range(-TOTP_WINDOW, TOTP_WINDOW + 1):
+            step = now_counter + delta
+            if consume and step <= last_step:
+                continue
+            if hmac.compare_digest(code, totp_compute(secret_b32, step)):
+                if consume:
+                    _TOTP_USED_STEPS[sh] = step
+                    if len(_TOTP_USED_STEPS) > 512:
+                        _TOTP_USED_STEPS.clear()
+                    _TOTP_USED_STEPS[sh] = step
+                return True
     return False
 
 
@@ -2014,6 +2303,7 @@ def totp_clear(username):
             totp_save(d)
             return True
     return False
+
 
 
 def totp_provisioning_uri(username, secret, issuer="Netryx"):
@@ -2322,7 +2612,7 @@ def token_name(value):
     if NETRYX_TOKEN and hmac.compare_digest(value, NETRYX_TOKEN):
         return "env-token"
     for t in load_tokens().get("tokens", []):
-        if hmac.compare_digest(value, t.get("token", "")):
+        if _token_matches(value, t):
             return t.get("name") or t.get("id")
     return None
 
@@ -2341,12 +2631,18 @@ def audit(kind, **rec):
         rec["time"] = time.time()
         line = json.dumps(rec, default=str)
         with _AUDIT_LOCK:
-            with open(AUDIT_FILE, "a", encoding="utf-8") as f:
+            fd = os.open(AUDIT_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as f:
                 f.write(line + "\n")
+            try:
+                os.chmod(AUDIT_FILE, 0o600)
+            except Exception:
+                pass
             if os.path.getsize(AUDIT_FILE) > 1500000:        # trim when large
                 with open(AUDIT_FILE, "r", encoding="utf-8") as f:
                     lines = f.readlines()[-AUDIT_MAX:]
-                with open(AUDIT_FILE, "w", encoding="utf-8") as f:
+                fd2 = os.open(AUDIT_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd2, "w", encoding="utf-8") as f:
                     f.writelines(lines)
     except Exception:
         pass
@@ -2432,6 +2728,7 @@ def _audit_mcp(transport, who, ip, req):
 # ---- browser login sessions (cookie-based; in-memory) ----
 SESSIONS = {}                # token -> expiry epoch
 SESSIONS_LOCK = threading.Lock()
+MAX_SESSIONS = 256
 try:
     SESSION_TTL = max(1, int(os.environ.get("NETRYX_SESSION_DAYS", "30"))) * 86400
 except Exception:
@@ -2444,6 +2741,10 @@ def new_session():
     with SESSIONS_LOCK:
         for k in [k for k, v in SESSIONS.items() if v < now]:
             SESSIONS.pop(k, None)
+        if len(SESSIONS) >= MAX_SESSIONS:
+            oldest = sorted(SESSIONS.items(), key=lambda kv: kv[1])[:len(SESSIONS) - MAX_SESSIONS + 1]
+            for k, _ in oldest:
+                SESSIONS.pop(k, None)
         SESSIONS[tok] = now + SESSION_TTL
     return tok
 
@@ -2463,6 +2764,15 @@ def session_valid(tok):
 def drop_session(tok):
     with SESSIONS_LOCK:
         SESSIONS.pop(tok, None)
+
+
+def clear_sessions(keep_tok=None):
+    """Invalidate all active browser sessions except optional `keep_tok`."""
+    with SESSIONS_LOCK:
+        keep_exp = SESSIONS.get(keep_tok) if keep_tok else None
+        SESSIONS.clear()
+        if keep_tok and keep_exp and keep_exp > time.time():
+            SESSIONS[keep_tok] = keep_exp
 
 
 def login_page():
@@ -2547,7 +2857,7 @@ async function go(e){
     var body={username:document.getElementById('u').value,password:document.getElementById('p').value,remember:rm};
     var codeEl=document.getElementById('c');
     if(codeEl && codeEl.value) body.code=codeEl.value.replace(/\\D/g,'');
-    var r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    var r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json','X-Netryx-Request':'1'},body:JSON.stringify(body)});
     var d=await r.json().catch(function(){return {};});
     if(r.ok && d.ok){location.href='/';return false;}
     if(d.requires_2fa){
@@ -2572,7 +2882,9 @@ async function go(e){
 JOBS = {}
 JOBS_LOCK = threading.Lock()
 JOB_COUNTER = 0
+MAX_JOBS_KEPT = 32
 LAST_RESULTS = {"subnet": None, "devices": []}
+_LAST_HISTORY_MTIME = 0
 SCAN_LOCK = threading.Lock()          # guarantees only one discovery scan runs at a time
 
 
@@ -2636,19 +2948,33 @@ def _scheduler_loop():
 
 
 def _restore_last_results():
-    """On startup, repopulate LAST_RESULTS from the most recent saved scan so the
-    dashboard, baseline diff and MCP reflect the previous run after a restart."""
+    """On startup (or when history changes on disk from a stdio MCP / CLI process),
+    repopulate LAST_RESULTS from the most recent saved scan so the dashboard,
+    baseline diff and MCP reflect the latest run."""
+    global _LAST_HISTORY_MTIME
     try:
+        try:
+            _LAST_HISTORY_MTIME = os.stat(HISTORY_DIR).st_mtime_ns
+        except Exception:
+            _LAST_HISTORY_MTIME = 0
         hist = list_history()
         if hist:
             rec = _load_json(os.path.join(HISTORY_DIR, hist[0]["file"]), None)
-            if rec and rec.get("devices"):
+            if rec and rec.get("devices") is not None:
                 LAST_RESULTS["subnet"] = rec.get("subnet")
-                # Overlay the latest saved friendly names — the snapshot may
-                # predate a rename done after that scan.
                 LAST_RESULTS["devices"] = apply_meta(rec.get("devices", []))
     except Exception:
         pass
+
+
+def _sync_last_results_if_changed():
+    """Refresh LAST_RESULTS if another process wrote a newer scan to HISTORY_DIR."""
+    try:
+        st = os.stat(HISTORY_DIR).st_mtime_ns
+    except Exception:
+        return
+    if st != _LAST_HISTORY_MTIME and not discovery_running():
+        _restore_last_results()
 
 
 def new_job(jtype):
@@ -2660,6 +2986,13 @@ def new_job(jtype):
                      "total": 0, "done": 0, "devices": [], "result": None,
                      "error": None, "new_devices": [], "new_ports": 0,
                      "cancel": False, "stopped": False, "started": time.time()}
+        if len(JOBS) > MAX_JOBS_KEPT:
+            done_ids = sorted(
+                [k for k, v in JOBS.items() if k != jid and v.get("status") != "running"],
+                key=lambda k: int(k) if str(k).isdigit() else 0,
+            )
+            for k in done_ids[:max(0, len(JOBS) - MAX_JOBS_KEPT)]:
+                JOBS.pop(k, None)
     return jid, JOBS[jid]
 
 
@@ -2741,23 +3074,36 @@ def parse_targets(text):
         try:
             if "-" in t and "/" not in t:
                 lo, hi = t.split("-", 1)
-                lo_i = int(ipaddress.ip_address(lo.strip()))
+                lo_addr = ipaddress.ip_address(lo.strip())
                 hs = hi.strip()
-                hi_i = int(ipaddress.ip_address(hs)) if "." in hs \
-                    else int(ipaddress.ip_address(lo.strip().rsplit(".", 1)[0] + "." + hs))
+                hi_addr = ipaddress.ip_address(hs) if "." in hs \
+                    else ipaddress.ip_address(lo.strip().rsplit(".", 1)[0] + "." + hs)
+                lo_i, hi_i = int(lo_addr), int(hi_addr)
                 if hi_i < lo_i:
                     lo_i, hi_i = hi_i, lo_i
                 if hi_i - lo_i + 1 > 65536:
                     raise ValueError("range larger than a /16")
+                ok_lo, reason_lo = validate_target_ip(str(ipaddress.ip_address(lo_i)))
+                ok_hi, reason_hi = validate_target_ip(str(ipaddress.ip_address(hi_i)))
+                if not ok_lo or not ok_hi:
+                    raise ValueError(reason_lo or reason_hi or "target not allowed")
                 specs.append((t, "range", lo_i, hi_i))
             elif "/" in t:
                 _net = ipaddress.ip_network(t, strict=False)
                 if _net.version == 4 and _net.prefixlen < 16:
                     raise ValueError("prefix broader than /16")
+                if _net.version == 6 and _net.prefixlen < 112:
+                    raise ValueError("IPv6 prefix broader than /112")
+                sample_ip = str(next(_net.hosts(), _net.network_address))
+                ok_net, reason_net = validate_target_ip(sample_ip)
+                if not ok_net:
+                    raise ValueError(reason_net or "network target not allowed")
                 specs.append((t, "net", _net))
             else:
-                ipaddress.ip_address(t)
-                specs.append((t, "ip", t))
+                ok_ip, reason_ip = validate_target_ip(t)
+                if not ok_ip:
+                    raise ValueError(reason_ip or "target IP not allowed")
+                specs.append((t, "ip", str(ipaddress.ip_address(t))))
         except Exception:
             errors.append(t)
     hosts, idx, targets, seen, LIMIT = [], [], [], set(), 65534
@@ -2769,6 +3115,9 @@ def parse_targets(text):
             for ip in gen:
                 if ip in seen:
                     continue
+                ok_h, _ = validate_target_ip(ip)
+                if not ok_h:
+                    continue
                 seen.add(ip); hosts.append(ip); idx.append(ti)
                 if len(hosts) >= LIMIT:
                     break
@@ -2779,6 +3128,9 @@ def parse_targets(text):
             for n in range(spec[2], spec[3] + 1):
                 ip = str(ipaddress.ip_address(n))
                 if ip in seen:
+                    continue
+                ok_h, _ = validate_target_ip(ip)
+                if not ok_h:
                     continue
                 seen.add(ip); hosts.append(ip); idx.append(ti)
                 if len(hosts) >= LIMIT:
@@ -2822,6 +3174,7 @@ def apply_meta(devices):
 
 
 def _finalize(job, alive, subnet, cancelled):
+    global _LAST_HISTORY_MTIME
     alive.sort(key=lambda d: socket.inet_aton(d["ip"]))
     job["devices"] = alive
     src = job.get("source") or "unknown"
@@ -2837,6 +3190,10 @@ def _finalize(job, alive, subnet, cancelled):
     LAST_RESULTS["subnet"] = subnet
     LAST_RESULTS["devices"] = alive
     save_history(subnet, alive, src, status="complete")
+    try:
+        _LAST_HISTORY_MTIME = os.stat(HISTORY_DIR).st_mtime_ns
+    except Exception:
+        pass
 
 
 def run_discovery(job, subnet, scan_ports=False, port_profile="quick",
@@ -3082,6 +3439,11 @@ def _run_discovery_inner(job, subnet, scan_ports=False, port_profile="quick",
 
 
 def run_portscan(job, ip, profile="extended", req_workers="auto"):
+    ok_ip, reason = validate_target_ip(ip)
+    if not ok_ip:
+        job["status"] = "error"
+        job["error"] = reason or "invalid target IP"
+        return
     ports = get_ports(profile)
     job["phase"] = "Scanning %d ports on %s" % (len(ports), ip)
     job["total"] = len(ports)
@@ -3101,8 +3463,12 @@ def run_portscan(job, ip, profile="extended", req_workers="auto"):
     run_bounded(scan_one, ports, compute_workers(profile, req_workers), job,
                 on_result=lambda r: found.append(r) if r is not None else None)
     found.sort()
+    banners = {}
+    if found and not job.get("cancel"):
+        run_bounded(lambda p: (p, grab_banner(ip, p)), found, min(32, max(1, len(found))), job,
+                    on_result=lambda r: banners.__setitem__(r[0], r[1]) if r else None)
     open_ports = [{"port": p, "service": COMMON_PORTS.get(p, "unknown"),
-                   "banner": grab_banner(ip, p), "url": web_url(ip, p)} for p in found]
+                   "banner": banners.get(p), "url": web_url(ip, p)} for p in found]
     job["result"] = open_ports
     prev_ports = set()
     for d in LAST_RESULTS.get("devices", []):
@@ -3196,6 +3562,19 @@ def _print_scan_table(res):
 # --------------------------------------------------------------------------- #
 
 
+def _csv_safe(val):
+    """Neutralize spreadsheet formula injection (CSV injection) when exporting
+    attacker-controlled strings (mDNS, NetBIOS, SNMP, HTTP titles, banners)."""
+    if val is None or val == "":
+        return ""
+    if isinstance(val, (int, float)):
+        return val
+    s = str(val)
+    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + s
+    return s
+
+
 def devices_to_csv(devices):
     buf = io.StringIO()
     w = csv.writer(buf)
@@ -3204,11 +3583,19 @@ def devices_to_csv(devices):
     for d in devices:
         ports = "; ".join("%d/%s" % (p["port"], p["service"]) for p in d.get("ports", []))
         urls = "; ".join(p["url"] for p in d.get("ports", []) if p.get("url"))
-        w.writerow([d.get("ip", ""), d.get("mac") or "", d.get("name") or "",
-                    d.get("hostname") or "", d.get("vendor") or "", d.get("os") or "",
-                    d.get("device_type") or "",
-                    d.get("latency") if d.get("latency") is not None else "",
-                    "; ".join(d.get("mdns_services", [])), ports, urls])
+        w.writerow([
+            _csv_safe(d.get("ip", "")),
+            _csv_safe(d.get("mac") or ""),
+            _csv_safe(d.get("name") or ""),
+            _csv_safe(d.get("hostname") or ""),
+            _csv_safe(d.get("vendor") or ""),
+            _csv_safe(d.get("os") or ""),
+            _csv_safe(d.get("device_type") or ""),
+            d.get("latency") if d.get("latency") is not None else "",
+            _csv_safe("; ".join(d.get("mdns_services", []))),
+            _csv_safe(ports),
+            _csv_safe(urls),
+        ])
     return buf.getvalue()
 
 
@@ -3245,7 +3632,7 @@ def openapi_spec():
         "components": {
             "securitySchemes": {
                 "bearerAuth": {"type": "http", "scheme": "bearer",
-                               "description": "An API token: Authorization: Bearer nsk_... (manage tokens in the dashboard)."},
+                               "description": "An API token: Authorization: Bearer nsk_xxxx (manage tokens in the dashboard)."},
                 "basicAuth": {"type": "http", "scheme": "basic",
                               "description": "Admin username/password (NETRYX_USER / NETRYX_PASS)."}
             }
@@ -3377,7 +3764,7 @@ def openapi_spec():
                             "workers": {"type": "string"}}}}}},
                     "responses": {"200": ok}}},
             "/api/tokens": {
-                "get": {"tags": ["security"], "summary": "List API tokens (values are viewable)",
+                "get": {"tags": ["security"], "summary": "List API tokens (masked previews)",
                         "responses": {"200": ok}},
                 "post": {"tags": ["security"], "summary": "Create or delete an API token",
                     "requestBody": {"required": True, "content": {"application/json": {"schema": {
@@ -3396,14 +3783,39 @@ def openapi_spec():
                         "password": {"type": "string"}}}}}},
                 "responses": {"200": ok, "400": {"description": "password required"},
                               "403": {"description": "current password incorrect"}}}},
+            "/api/totp/status": {"get": {"tags": ["security"],
+                "summary": "Check whether TOTP two-factor authentication is enabled for the admin account",
+                "responses": {"200": ok}}},
+            "/api/totp/begin": {"post": {"tags": ["security"],
+                "summary": "Generate a new TOTP secret, otpauth URI, and inline SVG QR code for 2FA enrollment",
+                "responses": {"200": ok}}},
+            "/api/totp/confirm": {"post": {"tags": ["security"],
+                "summary": "Verify a 6-digit TOTP code + current password and persist 2FA enrollment",
+                "requestBody": {"required": True, "content": {"application/json": {"schema": {
+                    "type": "object", "required": ["secret", "code"], "properties": {
+                        "secret": {"type": "string"},
+                        "code": {"type": "string"},
+                        "current_password": {"type": "string"}}}}}},
+                "responses": {"200": ok, "400": {"description": "verification failed"},
+                              "403": {"description": "current password incorrect"}}}},
+            "/api/totp/disable": {"post": {"tags": ["security"],
+                "summary": "Disable TOTP 2FA for the admin account (requires current password)",
+                "requestBody": {"required": True, "content": {"application/json": {"schema": {
+                    "type": "object", "required": ["password"], "properties": {
+                        "password": {"type": "string"}}}}}},
+                "responses": {"200": ok, "403": {"description": "current password incorrect"}}}},
             "/login": {"get": {"tags": ["system"], "summary": "Login page (HTML)",
                 "security": [], "responses": {"200": ok}}},
             "/api/login": {"post": {"tags": ["security"], "summary": "Log in; sets a session cookie",
                 "security": [],
                 "requestBody": {"required": True, "content": {"application/json": {"schema": {
                     "type": "object", "required": ["username", "password"], "properties": {
-                        "username": {"type": "string"}, "password": {"type": "string"}}}}}},
-                "responses": {"200": ok, "401": {"description": "invalid username or password"}}}},
+                        "username": {"type": "string"},
+                        "password": {"type": "string"},
+                        "code": {"type": "string", "description": "6-digit TOTP code when 2FA is enabled"},
+                        "remember": {"type": "boolean", "default": True}}}}}},
+                "responses": {"200": ok, "401": {"description": "invalid credentials or 2FA code"},
+                              "429": {"description": "too many login attempts"}}}},
             "/api/logout": {"post": {"tags": ["security"], "summary": "Log out (clears the session)",
                 "responses": {"200": ok}}},
             "/mcp": {"post": {"tags": ["agent"],
@@ -3569,8 +3981,24 @@ def login_ok(ip):
         _LOGIN_FAILS.pop(ip, None)
 
 
+_HOST_RE = re.compile(r"^[A-Za-z0-9.\-_]+(?::\d{1,5})?$|^\[[0-9a-fA-F:]+\](?::\d{1,5})?$")
+_CSP_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; "
+    "connect-src 'self'; "
+    "font-src 'self' data:; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "frame-ancestors 'none'; "
+    "form-action 'self'"
+)
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "Netryx/" + VERSION
+    timeout = 15
 
     def log_message(self, *args):
         pass
@@ -3586,6 +4014,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("X-Permitted-Cross-Domain-Policies", "none")
+        if ctype.startswith("text/html"):
+            self.send_header("Content-Security-Policy", _CSP_POLICY)
         if extra:
             for k, v in extra.items():
                 self.send_header(k, v)
@@ -3595,15 +4028,96 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
 
-    def _body(self):
+    def _body(self, max_bytes=None):
+        limit = max_bytes if max_bytes is not None else MAX_BODY_BYTES
         try:
-            length = int(self.headers.get("Content-Length", 0))
-            if length > MAX_BODY_BYTES:      # refuse oversized bodies before reading (anti-OOM)
-                self.close_connection = True
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is None:
                 return {}
-            return json.loads((self.rfile.read(length) if length else b"{}").decode("utf-8") or "{}")
+            length = int(raw_len)
+            if length < 0 or length > limit:
+                self.close_connection = True
+                return None
+            if length == 0:
+                return {}
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype and ctype not in ("application/json", "text/json"):
+                return None
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                self.close_connection = True
+                return None
+            parsed = json.loads(raw.decode("utf-8"))
+            if not isinstance(parsed, (dict, list)):
+                return None
+            return parsed
         except Exception:
-            return {}
+            return None
+
+    def _check_host_and_csrf(self):
+        """Defense against DNS rebinding and cross-site request forgery (CSRF).
+        Returns True if request is allowed, or sends 400/403/415 and returns False."""
+        host = (self.headers.get("Host") or "").strip().lower()
+        if host:
+            if not _HOST_RE.match(host):
+                self._send(400, {"error": "invalid Host header"})
+                return False
+            host_only = host.rsplit(":", 1)[0] if (":" in host and not host.startswith("[")) else host
+            if NETRYX_ALLOWED_HOSTS:
+                if host not in NETRYX_ALLOWED_HOSTS and host_only not in NETRYX_ALLOWED_HOSTS:
+                    self._send(403, {"error": "disallowed Host header"})
+                    return False
+            else:
+                # Default DNS rebinding defense: allow IP literals, localhost, single-label
+                # LAN hostnames, local suffixes (.local, .lan, .home, .internal, .arpa, .corp),
+                # or this machine's hostname/FQDN; block arbitrary external domain names.
+                is_ip = False
+                try:
+                    ipaddress.ip_address(host_only.strip("[]"))
+                    is_ip = True
+                except Exception:
+                    is_ip = False
+                if not is_ip and "." in host_only:
+                    local_names = {
+                        "localhost",
+                        "localhost.localdomain",
+                        socket.gethostname().lower(),
+                        socket.getfqdn().lower(),
+                    }
+                    lan_suffixes = (".local", ".lan", ".home", ".internal", ".arpa", ".corp", ".localdomain")
+                    if host_only not in local_names and not host_only.endswith(lan_suffixes):
+                        self._send(403, {"error": "disallowed Host header (DNS rebinding protection)"})
+                        return False
+        if self.command == "POST":
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin:
+                if origin.lower() == "null":
+                    self._send(403, {"error": "cross-origin request blocked (null Origin)"})
+                    return False
+                try:
+                    op = urlparse(origin)
+                    ohost = (op.netloc or "").strip().lower()
+                except Exception:
+                    ohost = ""
+                if not ohost or (host and ohost != host):
+                    self._send(403, {"error": "cross-origin request blocked (Origin mismatch)"})
+                    return False
+            sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sfs and sfs not in ("same-origin", "none"):
+                self._send(403, {"error": "cross-site request blocked (Sec-Fetch-Site)"})
+                return False
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype and ctype not in ("application/json", "text/json"):
+                self._send(415, {"error": "Unsupported Content-Type: application/json required"})
+                return False
+            # If request relies on ambient/browser auth (no explicit Authorization header),
+            # require X-Netryx-Request header to block cross-site HTML form / beacon CSRF.
+            if not self.headers.get("Authorization"):
+                xreq = (self.headers.get("X-Netryx-Request") or "").strip()
+                if not xreq:
+                    self._send(403, {"error": "CSRF check failed: X-Netryx-Request header required"})
+                    return False
+        return True
 
     def _client_is_local(self):
         ip = self.client_address[0] if self.client_address else ""
@@ -3624,11 +4138,25 @@ class Handler(BaseHTTPRequestHandler):
         hdr = self.headers.get("Authorization", "")
         if not hdr.startswith("Basic "):
             return False
+        ip = self._client_ip()
+        if login_blocked(ip):
+            return False
         try:
             user, _, pw = base64.b64decode(hdr[6:].strip()).decode("utf-8", "replace").partition(":")
         except Exception:
+            login_fail(ip)
             return False
-        return verify_admin(user, pw)
+        if not verify_admin(user, pw):
+            login_fail(ip)
+            return False
+        # When 2FA (TOTP) is enabled for this admin account, password-only HTTP Basic
+        # Auth is disabled so 2FA cannot be bypassed; callers must use a 2FA browser
+        # session or a scoped Bearer API token.
+        if totp_enabled(user):
+            login_fail(ip)
+            return False
+        login_ok(ip)
+        return True
 
     def _cookie(self, name):
         for part in (self.headers.get("Cookie", "") or "").split(";"):
@@ -3638,23 +4166,41 @@ class Handler(BaseHTTPRequestHandler):
         return ""
 
     def _auth_method(self):
+        cached = getattr(self, "_cached_auth_method", None)
+        if cached is not None:
+            return cached
+        res = "none"
+        ip = self._client_ip()
         if NETRYX_OPEN:
-            return "open"
-        if NETRYX_TRUST_LOCALHOST and self._client_is_local():
-            return "localhost"
-        if session_valid(self._cookie("ns_session")):
-            return "session"
-        tok = self._bearer()
-        if tok and token_valid(tok):
-            return "token"
-        if self._basic_ok():
-            return "basic"
-        return "none"
+            res = "open"
+        elif NETRYX_TRUST_LOCALHOST and self._client_is_local():
+            res = "localhost"
+        elif session_valid(self._cookie("ns_session")):
+            res = "session"
+        else:
+            tok = self._bearer()
+            if tok:
+                if not login_blocked(ip) and token_valid(tok):
+                    res = "token"
+                else:
+                    login_fail(ip)
+            elif self._basic_ok():
+                res = "basic"
+        self._cached_auth_method = res
+        return res
 
     def _authed(self):
         return self._auth_method() != "none"
 
+    def _require_admin_session(self):
+        """Sensitive account/credential/token management endpoints require an
+        interactive admin session (or open/trusted-localhost mode) and cannot be
+        called using a scoped Bearer API token."""
+        return self._auth_method() in ("session", "localhost", "open")
+
     def _deny(self):
+        if login_blocked(self._client_ip()):
+            return self._send(429, {"error": "too many failed authentication attempts — wait a few minutes"})
         # Browsers navigating to a page are redirected to the styled login screen;
         # API / fetch callers get a plain 401 (no WWW-Authenticate -> no browser popup).
         p = urlparse(self.path).path
@@ -3677,6 +4223,8 @@ class Handler(BaseHTTPRequestHandler):
         return m   # localhost / open / none
 
     def do_GET(self):
+        if not self._check_host_and_csrf():
+            return
         parsed = urlparse(self.path)
         path, qs = parsed.path, parse_qs(parsed.query)
         if path == "/login":
@@ -3711,10 +4259,18 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/totp/status":
             user = load_admin().get("username")
             return self._send(200, {"enabled": totp_enabled(user), "username": user})
+        if path == "/api/last":
+            _sync_last_results_if_changed()
+            running = discovery_running()
+            return self._send(200, {"subnet": LAST_RESULTS.get("subnet"),
+                                    "devices": LAST_RESULTS.get("devices", []),
+                                    "running_job_id": running["id"] if running else None})
         if path == "/api/job":
+            _sync_last_results_if_changed()
             job = JOBS.get((qs.get("id") or [None])[0])
             return self._send(200, job) if job else self._send(404, {"error": "no such job"})
         if path == "/api/history":
+            _sync_last_results_if_changed()
             f = (qs.get("file") or [None])[0]
             if f:
                 if not re.match(r"^scan_\d+\.json$", f):
@@ -3727,6 +4283,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(404, {"error": "not found"})
             return self._send(200, list_history())
         if path == "/api/export":
+            _sync_last_results_if_changed()
             fmt = (qs.get("format") or ["json"])[0]
             devs = LAST_RESULTS.get("devices", [])
             if fmt == "csv":
@@ -3735,6 +4292,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, json.dumps(devs, indent=2), "application/json",
                               {"Content-Disposition": "attachment; filename=netryx.json"})
         if path == "/api/baseline":
+            _sync_last_results_if_changed()
             b = load_baseline()
             diff = diff_against_baseline(LAST_RESULTS.get("devices", []), b) \
                 if b.get("devices") else None
@@ -3834,14 +4392,27 @@ class Handler(BaseHTTPRequestHandler):
                 audit("unsubscribe", transport="sse", caller=who, sid=sid)
             return
         if path == "/api/tokens":
+            if not self._require_admin_session():
+                return self._send(403, {"error": "admin browser session required to list tokens"})
             return self._send(200, {"tokens": list_tokens(),
                                     "trust_localhost": NETRYX_TRUST_LOCALHOST,
                                     "admin": bool(NETRYX_PASS)})
         return self._send(404, {"error": "not found"})
 
     def do_POST(self):
+        if not self._check_host_and_csrf():
+            return
         path = urlparse(self.path).path
-        data = self._body()
+        # Check authentication BEFORE reading the request body on all protected routes.
+        if path not in ("/api/login", "/api/logout") and not self._authed():
+            self.close_connection = True
+            return self._deny()
+        body_limit = 16384 if path in ("/api/login", "/api/logout") else MAX_BODY_BYTES
+        data = self._body(max_bytes=body_limit)
+        if data is None:
+            return self._send(400, {"error": "invalid or oversized JSON request body"})
+        if path != "/mcp" and not isinstance(data, dict):
+            return self._send(400, {"error": "JSON object expected"})
         if path == "/api/login":
             ip = self._client_ip()
             if login_blocked(ip):
@@ -3877,9 +4448,9 @@ class Handler(BaseHTTPRequestHandler):
             drop_session(self._cookie("ns_session"))
             return self._send(200, {"ok": True}, extra={"Set-Cookie":
                 "ns_session=; Path=/; Max-Age=0%s" % COOKIE_ATTRS})
-        if not self._authed():
-            return self._deny()
         if path == "/api/totp/begin":
+            if not self._require_admin_session():
+                return self._send(403, {"error": "admin browser session required"})
             user = load_admin().get("username")
             secret = totp_secret_new()
             uri = totp_provisioning_uri(user, secret)
@@ -3894,19 +4465,28 @@ class Handler(BaseHTTPRequestHandler):
                 "issuer": "Netryx", "username": user,
                 "digits": TOTP_DIGITS, "period": TOTP_PERIOD})
         if path == "/api/totp/confirm":
+            if not self._require_admin_session():
+                return self._send(403, {"error": "admin browser session required"})
             user = load_admin().get("username")
+            cur_pw = data.get("current_password") or data.get("password") or ""
+            if auth_configured() and not verify_admin(user, cur_pw):
+                return self._send(403, {"error": "current password incorrect"})
             secret = (data.get("secret") or "").strip()
             code = (data.get("code") or "").strip()
             if not secret or not totp_verify(secret, code):
                 return self._send(400, {"error": "code did not verify - check your app's clock and try again"})
             totp_set(user, secret)
+            clear_sessions(keep_tok=self._cookie("ns_session"))
             return self._send(200, {"ok": True, "enabled": True})
         if path == "/api/totp/disable":
+            if not self._require_admin_session():
+                return self._send(403, {"error": "admin browser session required"})
             user = load_admin().get("username")
             pw = data.get("password") or ""
             if not verify_admin(user, pw):
                 return self._send(403, {"error": "current password incorrect"})
             totp_clear(user)
+            clear_sessions(keep_tok=self._cookie("ns_session"))
             return self._send(200, {"ok": True, "enabled": False})
         if path == "/mcp":
             try:
@@ -3916,6 +4496,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(500, {"error": "MCP module unavailable: %s" % e})
             # Bind the MCP tools to *this* running engine instance so /mcp sees
             # the same live scan results and jobs the web UI does.
+            _sync_last_results_if_changed()
             mcpmod.engine = sys.modules[__name__]
             items = data if isinstance(data, list) else [data]
             who, ip = self._caller_label(), self._client_ip()
@@ -3930,6 +4511,10 @@ class Handler(BaseHTTPRequestHandler):
             subnet = (data.get("subnet") or "").strip()
             if not subnet:
                 return self._send(400, {"error": "subnet required"})
+            hosts_preview, _, _, errs_preview = parse_targets(subnet)
+            if not hosts_preview:
+                return self._send(400, {"error": "no valid or permitted scan targets" + (
+                    ": " + ", ".join(errs_preview[:4]) if errs_preview else "")})
             # Only one discovery scan runs at a time. If one is already in flight
             # (manual, live-monitor or scheduled), attach to it instead of
             # spawning a parallel scan.
@@ -3953,6 +4538,9 @@ class Handler(BaseHTTPRequestHandler):
             ip = (data.get("ip") or "").strip()
             if not ip:
                 return self._send(400, {"error": "ip required"})
+            ok_ip, reason = validate_target_ip(ip)
+            if not ok_ip:
+                return self._send(400, {"error": reason or "invalid target ip"})
             profile = data.get("profile", "extended")
             if profile not in PORT_PROFILES:
                 profile = "extended"
@@ -3974,6 +4562,9 @@ class Handler(BaseHTTPRequestHandler):
             ip = (data.get("ip") or data.get("host") or "").strip()
             if not ip:
                 return self._send(400, {"error": "ip (or host) required"})
+            ok_ip, reason = validate_target_ip(ip)
+            if not ok_ip:
+                return self._send(400, {"error": reason or "invalid target ip"})
             community = data.get("community") or "public"
             try:
                 timeout = max(0.2, min(5.0, float(data.get("timeout", 1.5))))
@@ -3983,6 +4574,8 @@ class Handler(BaseHTTPRequestHandler):
                 port = int(data.get("port", 161))
             except Exception:
                 port = 161
+            if not (1 <= port <= 65535):
+                return self._send(400, {"error": "port must be 1..65535"})
             if data.get("walk"):
                 base = (data.get("oid") or "").strip()
                 if not base and data.get("oids"):
@@ -4015,6 +4608,7 @@ class Handler(BaseHTTPRequestHandler):
                         d["notes"] = data.get("notes")
             return self._send(200, {"ok": ok})
         if path == "/api/baseline":
+            _sync_last_results_if_changed()
             action = (data.get("action") or "set").strip().lower()
             devs = LAST_RESULTS.get("devices", [])
             if action == "set":
@@ -4032,6 +4626,8 @@ class Handler(BaseHTTPRequestHandler):
                                         "size": len(b.get("devices", {}))})
             return self._send(400, {"error": "unknown action"})
         if path == "/api/tokens":
+            if not self._require_admin_session():
+                return self._send(403, {"error": "admin browser session required to manage tokens"})
             action = (data.get("action") or "create").strip().lower()
             if action == "create":
                 return self._send(200, {"ok": True,
@@ -4040,6 +4636,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"ok": delete_token((data.get("id") or "").strip())})
             return self._send(400, {"error": "unknown action"})
         if path == "/api/credentials":
+            if not self._require_admin_session():
+                return self._send(403, {"error": "admin browser session required to change credentials"})
             newpw = data.get("password") or ""
             if not newpw:
                 return self._send(400, {"error": "password required"})
@@ -4047,6 +4645,7 @@ class Handler(BaseHTTPRequestHandler):
             if not verify_admin(cur_user, data.get("current_password") or ""):
                 return self._send(403, {"error": "current password incorrect"})
             a = set_admin(data.get("username") or cur_user, newpw)
+            clear_sessions(keep_tok=self._cookie("ns_session"))
             return self._send(200, {"ok": True, "username": a["username"]})
         if path == "/api/schedule":
             global _LAST_SCHED_RUN
@@ -4059,7 +4658,13 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
             if "targets" in data:
-                patch["targets"] = (data.get("targets") or "").strip()
+                t_val = (data.get("targets") or "").strip()
+                if t_val:
+                    hp, _, _, ep = parse_targets(t_val)
+                    if not hp:
+                        return self._send(400, {"error": "no valid or permitted schedule targets" + (
+                            ": " + ", ".join(ep[:4]) if ep else "")})
+                patch["targets"] = t_val
             if "scan_ports" in data:
                 patch["scan_ports"] = bool(data.get("scan_ports"))
             if "port_profile" in data:
@@ -4080,6 +4685,36 @@ class Handler(BaseHTTPRequestHandler):
                 cur["next_run"] = None
             return self._send(200, {"ok": True, **cur})
         return self._send(404, {"error": "not found"})
+
+
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer with daemon worker threads and a bounded concurrency
+    semaphore so a burst of slow/idle connections cannot exhaust OS threads."""
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True, max_threads=64):
+        self._conn_sem = threading.BoundedSemaphore(max_threads)
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
+
+    def process_request(self, request, client_address):
+        if not self._conn_sem.acquire(timeout=2.0):
+            try:
+                self.shutdown_request(request)
+            except Exception:
+                pass
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._conn_sem.release()
+            raise
 
 
 # --------------------------------------------------------------------------- #
@@ -4162,7 +4797,7 @@ def main():
     _restore_last_results()
     threading.Thread(target=_scheduler_loop, daemon=True).start()
     port = find_free_port(args.port, args.host)
-    httpd = ThreadingHTTPServer((args.host, port), Handler)
+    httpd = BoundedThreadingHTTPServer((args.host, port), Handler)
     shown = "127.0.0.1" if args.host in ("0.0.0.0", "") else args.host
     url = "http://%s:%d" % (shown, port)
 

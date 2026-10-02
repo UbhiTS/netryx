@@ -15,9 +15,13 @@ services:
     image: netryx:latest
     container_name: netryx
     network_mode: host          # REQUIRED — see your real LAN. Do not change to bridge.
+    cap_drop:
+      - ALL
     cap_add:
       - NET_RAW                 # ICMP ping only; not required (TCP discovery works without it).
                                 # No privileged mode needed.
+    security_opt:
+      - no-new-privileges:true
     # The image runs as a non-root user (uid 10001). With this host bind-mount
     # for /data, chown it once so that user can write:
     #     sudo chown -R 10001:10001 ./netryx-data

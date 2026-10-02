@@ -24,7 +24,7 @@ components:
     bearerAuth:
       type: "http"
       scheme: "bearer"
-      description: "An API token: Authorization: Bearer nsk_... (manage tokens in the dashboard)."
+      description: "An API token: Authorization: Bearer nsk_xxxx (manage tokens in the dashboard)."
     basicAuth:
       type: "http"
       scheme: "basic"
@@ -437,7 +437,7 @@ paths:
       tags:
       - "discovery"
       summary: "Update the server-side scan schedule"
-      description: "Scheduled scans run on the server even with no browser open. They use this endpoint's own targets/options (independent of the browser Live monitor), and only one scan runs at a time - a tick is skipped if a scan is already running."
+      description: "Scheduled scans run on the server even with no browser open. They use this endpoint's own targets/options (independent of the live monitor), and only one scan runs at a time — a tick is skipped if a scan is already running."
       requestBody:
         required: true
         content:
@@ -474,7 +474,7 @@ paths:
     get:
       tags:
       - "security"
-      summary: "List API tokens (values are viewable)"
+      summary: "List API tokens (masked previews)"
       responses:
         "200":
           description: "OK"
@@ -534,6 +534,71 @@ paths:
           description: "password required"
         "403":
           description: "current password incorrect"
+  "/api/totp/status":
+    get:
+      tags:
+      - "security"
+      summary: "Check whether TOTP two-factor authentication is enabled for the admin account"
+      responses:
+        "200":
+          description: "OK"
+  "/api/totp/begin":
+    post:
+      tags:
+      - "security"
+      summary: "Generate a new TOTP secret, otpauth URI, and inline SVG QR code for 2FA enrollment"
+      responses:
+        "200":
+          description: "OK"
+  "/api/totp/confirm":
+    post:
+      tags:
+      - "security"
+      summary: "Verify a 6-digit TOTP code + current password and persist 2FA enrollment"
+      requestBody:
+        required: true
+        content:
+          "application/json":
+            schema:
+              type: "object"
+              required:
+              - "secret"
+              - "code"
+              properties:
+                secret:
+                  type: "string"
+                code:
+                  type: "string"
+                current_password:
+                  type: "string"
+      responses:
+        "200":
+          description: "OK"
+        "400":
+          description: "verification failed"
+        "403":
+          description: "current password incorrect"
+  "/api/totp/disable":
+    post:
+      tags:
+      - "security"
+      summary: "Disable TOTP 2FA for the admin account (requires current password)"
+      requestBody:
+        required: true
+        content:
+          "application/json":
+            schema:
+              type: "object"
+              required:
+              - "password"
+              properties:
+                password:
+                  type: "string"
+      responses:
+        "200":
+          description: "OK"
+        "403":
+          description: "current password incorrect"
   "/login":
     get:
       tags:
@@ -563,11 +628,19 @@ paths:
                   type: "string"
                 password:
                   type: "string"
+                code:
+                  type: "string"
+                  description: "6-digit TOTP code when 2FA is enabled"
+                remember:
+                  type: "boolean"
+                  default: true
       responses:
         "200":
           description: "OK"
         "401":
-          description: "invalid username or password"
+          description: "invalid credentials or 2FA code"
+        "429":
+          description: "too many login attempts"
   "/api/logout":
     post:
       tags:
