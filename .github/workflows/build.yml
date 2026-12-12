@@ -33,7 +33,7 @@ jobs:
       version: ${{ steps.bump.outputs.version }}
       released: ${{ steps.bump.outputs.released }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0          # need full tag history
       - name: Compute next version
@@ -88,10 +88,10 @@ jobs:
     name: Security & robustness test suite
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
+          python-version: "3.15"
       - name: Run unit & adversarial security tests
         run: python -m unittest discover -s tests -v
 
@@ -100,18 +100,31 @@ jobs:
     runs-on: ubuntu-latest
     needs: [version, test]
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build image for security scan
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: "false"
+        with:
+          context: .
+          load: true
+          tags: netryx:scan
+      - name: Scan container image (fixed high/critical CVEs)
+        run: >
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock
+          aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+          image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 netryx:scan
       - name: Log in to GHCR
         if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Image tags & labels
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@dc802804100637a89fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/${{ github.repository }}
           flavor: latest=false
@@ -122,12 +135,13 @@ jobs:
             type=ref,event=pr
             type=sha
       - name: Build and push image
-        uses: docker/build-push-action@v6
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         env:
           DOCKER_BUILD_RECORD_UPLOAD: "false"   # don't upload the .dockerbuild artifact (it broke the release download)
         with:
           context: .
-          push: ${{ github.event_name != 'pull_request' }}
+          push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
 
@@ -136,16 +150,16 @@ jobs:
     runs-on: windows-latest
     needs: [test]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
+          python-version: "3.15"
       - name: Install PyInstaller
-        run: pip install pyinstaller
+        run: pip install --upgrade pip pyinstaller
       - name: Build Netryx.exe
         run: pyinstaller --onefile --name Netryx --console --add-data "ui.html;." --add-data "openapi.yaml;." --hidden-import netryx_mcp --hidden-import netryx netryx.py
       - name: Upload exe artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Netryx-windows-exe
           path: dist/Netryx.exe
@@ -159,14 +173,14 @@ jobs:
     runs-on: macos-14
     needs: [version, test]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install universal2 Python (python.org)
         run: |
-          curl -fsSL -o python.pkg https://www.python.org/ftp/python/3.12.7/python-3.12.7-macos11.pkg
+          curl -fsSL -o python.pkg https://www.python.org/ftp/python/3.15.3/python-3.15.3-macos11.pkg
           sudo installer -pkg python.pkg -target /
       - name: Build universal2 binary
         run: |
-          PY=/Library/Frameworks/Python.framework/Versions/3.12/bin/python3
+          PY=/Library/Frameworks/Python.framework/Versions/3.15/bin/python3
           "$PY" -m pip install --upgrade pip pyinstaller
           "$PY" -m PyInstaller --onefile --target-arch universal2 --name netryx --console \
             --add-data "ui.html:." --add-data "openapi.yaml:." \
@@ -178,7 +192,7 @@ jobs:
           lipo -info netryx || file netryx || true   # expect: x86_64 arm64
           tar -czf netryx-macos-universal.tar.gz netryx
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: netryx-macos-universal
           path: dist/netryx-macos-universal.tar.gz
@@ -191,12 +205,12 @@ jobs:
     env:
       VER: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
+          python-version: "3.15"
       - name: Install PyInstaller
-        run: pip install pyinstaller
+        run: pip install --upgrade pip pyinstaller
       - name: Build one-file binary
         run: pyinstaller --onefile --name netryx --console --add-data "ui.html:." --add-data "openapi.yaml:." --hidden-import netryx_mcp --hidden-import netryx netryx.py
       - name: Portable tarball
@@ -234,7 +248,7 @@ jobs:
           chmod +x appimagetool
           ARCH=x86_64 ./appimagetool --appimage-extract-and-run "$appdir" "Netryx-${VER}-x86_64.AppImage"
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: netryx-linux
           path: |
@@ -250,17 +264,17 @@ jobs:
     if: needs.version.outputs.released == 'true'
     steps:
       - name: Download Windows artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: Netryx-windows-exe
           path: dist
       - name: Download macOS artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: netryx-macos-universal
           path: dist
       - name: Download Linux artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: netryx-linux
           path: dist
@@ -302,7 +316,7 @@ jobs:
             echo "Data is stored per-user (\`~/.local/share/Netryx\`, \`~/Library/Application Support/Netryx\`, \`%APPDATA%\\Netryx\`). Set \`NETRYX_DATA\` to override."
           } > release_notes.md
       - name: Publish release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ needs.version.outputs.tag }}
           name: Netryx ${{ needs.version.outputs.tag }}
