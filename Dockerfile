@@ -3,17 +3,14 @@
 # (ping, ip neigh/route, arp). Build small and run with HOST networking so the
 # container can actually see your LAN, ARP table, mDNS and SNMP traffic.
 
-FROM python:3.15.3-slim-trixie@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d
+FROM python:3.15.3-alpine3.25@sha256:f45f653bdb4fe612ace86462b88f185fbcd54d2a000bff80be87fc09e1605732
 
 # The service runs as a non-root user below. Docker's NET_RAW bounding
 # capability alone does not make it effective for that user, so grant the
 # ping executable the narrow file capability it needs.
-RUN apt-get update \
-    && apt-get upgrade -y \
-    && apt-get install -y --no-install-recommends \
-        iputils-ping iproute2 net-tools libcap2-bin \
+RUN apk upgrade --no-cache \
+    && apk add --no-cache iputils-ping iproute2 net-tools libcap-utils ca-certificates \
     && setcap cap_net_raw=ep "$(command -v ping)" \
-    && rm -rf /var/lib/apt/lists/* \
     # Pure-stdlib runtime: strip unused packaging tools (pip/setuptools/wheel)
     # to shrink the image and eliminate unreachable packaging CVEs (e.g. CVE-2025-47273).
     && rm -rf /usr/local/lib/python*/site-packages/* \
@@ -36,9 +33,10 @@ ENV NETRYX_DATA=/data \
 # NOTE: with a host bind-mount for /data, chown it once on the host so this
 # user can write:  sudo chown -R 10001:10001 ./netryx-data
 # (or override in compose with  user: "0:0"  to revert to root).
-RUN useradd -r -u 10001 -m -d /home/netryx netryx \
+RUN addgroup -g 10001 netryx \
+    && adduser -D -u 10001 -G netryx netryx \
     && mkdir -p /data \
-    && chown -R netryx:netryx /data /app
+    && chown netryx:netryx /data
 USER netryx
 
 VOLUME ["/data"]

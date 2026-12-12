@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 TEST_DATA_DIR = tempfile.mkdtemp(prefix="netryx_test_suite_")
 os.environ["NETRYX_DATA"] = TEST_DATA_DIR
@@ -337,6 +338,18 @@ class NetryxSecurityAndRobustnessTests(unittest.TestCase):
             )
             statuses.append(st)
         self.assertIn(429, statuses)
+
+    def test_vendor_download_requires_https_and_limits_bytes(self):
+        self.assertTrue(all(url.startswith("https://") for url in netryx.OUI_URLS))
+        with self.assertRaises(ValueError):
+            netryx._HttpsRedirect().redirect_request(
+                None, None, 302, "", {}, "http://example.org/oui.txt")
+        with patch("urllib.request.build_opener") as opener:
+            response = opener.return_value.open.return_value.__enter__.return_value
+            with patch.object(netryx, "OUI_MAX_BYTES", 1024):
+                response.read.return_value = b"x" * 1025
+                self.assertFalse(netryx.download_oui()["ok"])
+                response.read.assert_called_with(1025)
 
     def test_sec07_file_permissions(self):
         dir_mode = stat.S_IMODE(os.stat(TEST_DATA_DIR).st_mode)

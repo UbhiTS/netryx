@@ -1024,9 +1024,17 @@ def mdns_sweep(timeout=2.5):
 _OUI_EXT = None
 OUI_URLS = [
     "https://standards-oui.ieee.org/oui/oui.txt",
-    "http://standards-oui.ieee.org/oui/oui.txt",
     "https://standards-oui.ieee.org/oui/oui.csv",
 ]
+
+OUI_MAX_BYTES = 32 * 1024 * 1024
+
+
+class _HttpsRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlparse(newurl).scheme != "https":
+            raise ValueError("Insecure vendor database redirect")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def _oui_search_paths():
@@ -1086,11 +1094,15 @@ def oui_status():
 def download_oui():
     global _OUI_EXT
     last_err = "no url reachable"
+    opener = urllib.request.build_opener(_HttpsRedirect())
     for url in OUI_URLS:
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Netryx/" + VERSION})
-            with urllib.request.urlopen(req, timeout=90) as r:
-                data = r.read()
+            with opener.open(req, timeout=90) as r:
+                data = r.read(OUI_MAX_BYTES + 1)
+            if len(data) > OUI_MAX_BYTES:
+                last_err = "vendor database exceeded size limit"
+                continue
             if not data or len(data) < 1000:
                 last_err = "downloaded file looked empty"
                 continue
@@ -1878,7 +1890,8 @@ def _emit(events):
                     req = urllib.request.Request(
                         NETRYX_WEBHOOK, data=json.dumps(payload).encode("utf-8"),
                         headers={"Content-Type": "application/json"})
-                    urllib.request.urlopen(req, timeout=5).read()
+                    with urllib.request.urlopen(req, timeout=5):
+                        pass  # Delivery only. Never buffer an untrusted response body.
             except Exception:
                 pass
         if NETRYX_MQTT:
@@ -4273,7 +4286,7 @@ class Handler(BaseHTTPRequestHandler):
             _sync_last_results_if_changed()
             f = (qs.get("file") or [None])[0]
             if f:
-                if not re.match(r"^scan_\d+\.json$", f):
+                if not re.fullmatch(r"scan_[0-9]+\.json", f):
                     return self._send(400, {"error": "bad file"})
                 rec = _load_json(os.path.join(HISTORY_DIR, f), None)
                 if rec:
