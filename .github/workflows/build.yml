@@ -187,11 +187,19 @@ jobs:
           python-version: "3.15"
           check-latest: true
       - name: Verify Windows runtime before bundling
-        run: python -c "import sys,ssl; print(sys.version,ssl.OPENSSL_VERSION); assert sys.version_info >= (3,15,3) and ssl.OPENSSL_VERSION_INFO >= (3,5,10)"
+        shell: bash
+        run: |
+          python - <<'PY'
+          import ssl, sys
+          print(sys.version, ssl.OPENSSL_VERSION)
+          # Python reports OpenSSL 3.5.10 as (3, 5, 0, 10, 0).
+          if sys.version_info < (3, 15, 3) or ssl.OPENSSL_VERSION_INFO < (3, 5, 0, 10):
+              sys.exit("Netryx requires Python 3.15.3+ and OpenSSL 3.5.10+ on Windows")
+          PY
       - name: Install PyInstaller
         run: python -m pip install --upgrade pip pyinstaller
       - name: Build Netryx.exe
-        run: pyinstaller --onefile --name Netryx --console --add-data "ui.html;." --add-data "openapi.yaml;." --hidden-import netryx_mcp --hidden-import netryx netryx.py
+        run: python -m PyInstaller --onefile --name Netryx --console --add-data "ui.html;." --add-data "openapi.yaml;." --hidden-import netryx_mcp --hidden-import netryx netryx.py
       - name: Upload exe artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
