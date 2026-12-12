@@ -13,7 +13,12 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         iputils-ping iproute2 net-tools libcap2-bin \
     && setcap cap_net_raw=ep "$(command -v ping)" \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    # Pure-stdlib runtime: strip unused packaging tools (pip/setuptools/wheel)
+    # to shrink the image and eliminate unreachable packaging CVEs (e.g. CVE-2025-47273).
+    && rm -rf /usr/local/lib/python*/site-packages/* \
+              /usr/local/lib/python*/ensurepip/_bundled \
+              /usr/local/bin/pip* /usr/local/bin/wheel*
 
 WORKDIR /app
 # netryx_mcp.py is required for the /mcp endpoint; openapi.yaml is optional
